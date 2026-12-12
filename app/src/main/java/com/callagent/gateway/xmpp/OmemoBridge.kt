@@ -60,6 +60,55 @@ class OmemoBridge(
         const val NODE_VERIFICATION = "$AXOLOTL.verification"
         const val PUBSUB = "http://jabber.org/protocol/pubsub"
         const val DISCO_INFO = "http://jabber.org/protocol/disco#info"
+
+        // One identity, one feature list, two consumers: the disco#info
+        // answer below and the XEP-0115 caps hash in presence.  A
+        // Conversations that sees an unknown caps ver in our presence
+        // resolves it by querying our disco — and then re-hashes the
+        // answer with its own EntityCapabilities.hash to check it
+        // against the ver we advertised.  The two must therefore come
+        // from the same source, or the client discards the answer as a
+        // mismatch and the number-JIDs stay non-callable.
+        const val DISCO_CATEGORY = "gateway"
+        const val DISCO_TYPE = "sms"
+        const val DISCO_NAME = "gsm2xmpp"
+        const val CAPS_NODE = "gsm2xmpp"
+        val DISCO_FEATURES = listOf(
+            "$NODE_DEVICES+notify",
+            "urn:ietf:rfc:3264",
+            "urn:xmpp:jingle:1",
+            "urn:xmpp:jingle:apps:rtp:1",
+            "urn:xmpp:jingle:apps:rtp:audio",
+            "urn:xmpp:jingle:transports:ice-udp:1",
+            "urn:xmpp:jingle:apps:dtls:0",
+            "urn:xmpp:jingle-message:0",
+        )
+
+        /** The ver attribute for [capsXml] — hashed the way this
+         *  Conversations fork re-hashes our disco answer, which is not
+         *  the way the XEP itself prescribes: identities and features
+         *  joined with '<' separators instead of newlines.  Matching
+         *  the XEP here would make the check faithful and useless. */
+        fun capsVer(): String {
+            fun clean(v: String) = v.replace("<", "&lt;")
+            val s = StringBuilder()
+            s.append(clean(DISCO_CATEGORY)).append('/')
+                .append(clean(DISCO_TYPE)).append('/')
+                // xml:lang, never set: the empty middle field their
+                // blankNull turns into the second of two slashes.
+                .append('/')
+                .append(clean(DISCO_NAME)).append('<')
+            for (f in DISCO_FEATURES.sorted()) s.append(clean(f)).append('<')
+            val sha1 = java.security.MessageDigest.getInstance("SHA-1")
+                .digest(s.toString().toByteArray(Charsets.UTF_8))
+            return java.util.Base64.getEncoder().encodeToString(sha1)
+        }
+
+        /** The caps element for our presence stanzas: what makes the
+         *  owner's client ask about us in the first place. */
+        fun capsXml(): String =
+            "<c xmlns='http://jabber.org/protocol/caps' hash='sha-1' " +
+            "node='$CAPS_NODE' ver='${capsVer()}'/>"
         private const val NUM_PREKEYS = 100
     }
 
@@ -72,6 +121,18 @@ class OmemoBridge(
     @Volatile private var ownerDevices: List<Int>? = null
     @Volatile private var ownerDevicesAt = 0L
     private val devicesLock = Object()
+
+    /** Sessions rebuilt from the peer's live bundle since this process
+     *  started, per device.  A stored session says nothing about the
+     *  peer's half of it: a crash storm here or a client reset there can
+     *  leave the two ratchets out of step, and then every normal message
+     *  we send lands as "Failed to decrypt OMEMO" forever, because the
+     *  sender never learns of the failure.  So once per process — the
+     *  window where a torn write or a peer reset could have slipped in —
+     *  the first send rebuilds from the peer's current bundle, which
+     *  makes that message a prekey one and re-bootstraps both sides. */
+    private val rebuiltThisProcess =
+        java.util.Collections.synchronizedSet(HashSet<SignalProtocolAddress>())
 
     // ── identity bootstrap ──────────────────────────────
 
@@ -138,16 +199,37 @@ class OmemoBridge(
     }
 
     private fun answerDisco(iq: XmlEl): String? {
-        if (iq.child("query", DISCO_INFO) == null) return null
+        val query = iq.child("query", DISCO_INFO) ?: return null
         val id = iq.attr("id") ?: return null
         val to = iq.attr("to") ?: return null
         val from = iq.attr("from") ?: return null
         // The devicelist+notify feature is what tells a Conversations that
         // this JID speaks its OMEMO dialect, the same signal its own
         // contacts' PEP publishes.
-        return "<iq type='result' id='${esc(id)}' from='${esc(to)}' to='${esc(from)}'>" +
-            "<query xmlns='$DISCO_INFO'>" +
-            "<feature var='$NODE_DEVICES+notify'/></query></iq>"
+        //
+        // The jingle set is what makes a number-JID callable in the
+        // owner's UI: RtpCapability requires jingle, ice-udp, rtp and
+        // dtls plus the rtp:audio feature before the call button lights,
+        // and jingle-message:0 is checked before a call is proposed at
+        // all — without it the tap dies as "contact doesn't support
+        // calls".  The features come from [DISCO_FEATURES] so the caps
+        // ver in our presence and this answer can never drift apart.
+        val sb = StringBuilder()
+        sb.append("<iq type='result' id='").append(esc(id)).append("' from='")
+            .append(esc(to)).append("' to='").append(esc(from)).append("'>")
+            .append("<query xmlns='$DISCO_INFO'")
+        // A caps-resolving query names our node+ver and rejects an
+        // answer whose node is not the one it asked about.
+        query.attr("node")?.let { sb.append(" node='").append(esc(it)).append("'") }
+        sb.append('>')
+        sb.append("<identity category='").append(esc(DISCO_CATEGORY))
+            .append("' type='").append(esc(DISCO_TYPE))
+            .append("' name='").append(esc(DISCO_NAME)).append("'/>")
+        for (f in DISCO_FEATURES) {
+            sb.append("<feature var='").append(esc(f)).append("'/>")
+        }
+        sb.append("</query></iq>")
+        return sb.toString()
     }
 
     private fun deviceListAnswer(id: String, from: String, to: String, node: String): String =
@@ -274,10 +356,11 @@ class OmemoBridge(
 
         val addrs = devices.map { SignalProtocolAddress(userJid, it) }
         for (a in addrs) {
-            if (!store.containsSession(a)) {
+            if (!store.containsSession(a) || a !in rebuiltThisProcess) {
                 val bundle = fetchBundle(userJid, a.deviceId) ?: continue
                 try {
                     SessionBuilder(store, a).process(bundle)
+                    rebuiltThisProcess.add(a)
                     log("OMEMO: built session to $userJid device ${a.deviceId}")
                 } catch (e: UntrustedIdentityException) {
                     log("OMEMO: identity conflict with $userJid device ${a.deviceId}: ${e.message}")

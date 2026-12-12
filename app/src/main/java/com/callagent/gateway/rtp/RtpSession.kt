@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * gsm2xmpp — XMPP component SMS bridge for the GSM gateway.
+ * Copyright (C) 2026 gsm2xmpp contributors
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ */
 package com.callagent.gateway.rtp
 
 import android.content.Context
@@ -48,8 +58,33 @@ class RtpSession(
     private val localPort: Int,
     private val remoteAddr: String,
     private val remotePort: Int,
-    private val payloadType: Int = RtpPacket.PT_PCMA
+    private val payloadType: Int = RtpPacket.PT_PCMA,
+    /** True when [payloadType] is a dynamic opus PT — the only codec a
+     *  modern libwebrtc offers, and therefore the only one a Jingle call
+     *  to the owner's Conversations can run on.  Opus runs narrowband
+     *  here: the GSM side of the bridge is 8 kHz PCM and the opus encoder
+     *  is fed that directly, while RTP timestamps ride the codec's 48 kHz
+     *  clock. */
+    private val opus: Boolean = false,
+    /** The SSRC to stamp on outgoing RTP.  The Jingle path passes the one
+     *  its session-accept signalled in <source>; zero means pick a random
+     *  one, which is what the SIP path has always done. */
+    private val ssrc: Long = 0
 ) {
+    /**
+     * Media transport for a session that does not own its socket — the
+     * Jingle path, where STUN, DTLS and RTP share one ICE port and this
+     * class becomes a pure codec/jitter engine over a demultiplexed
+     * queue.  When null, the session binds its own UDP socket exactly as
+     * the SIP path always has.
+     */
+    interface MediaTransport {
+        fun send(data: ByteArray)
+        fun receive(buf: ByteArray, timeoutMs: Int): Int   // -1 = nothing within the timeout
+    }
+
+    @Volatile var transport: MediaTransport? = null
+
     private val running = AtomicBoolean(false)
     /** Ensures the stop callback is delivered once, including a session that
      * failed during startup and never reached the running state. */
@@ -92,11 +127,12 @@ class RtpSession(
     // Codec
     private val g722Encoder = G722Codec()
     private val g722Decoder = G722Codec()
+    private val opusCodec = if (opus) OpusCodec() else null
 
     // RTP state
     private var txSequence = 0
     private var txTimestamp = 0L
-    private val txSsrc = (Math.random() * 0xFFFFFFFFL).toLong()
+    private val txSsrc = if (ssrc != 0L) ssrc else (Math.random() * 0xFFFFFFFFL).toLong()
 
     // ── SRTP ────────────────────────────────────────────
     // Set before start() when the call negotiated SDES, left null for plain
@@ -130,7 +166,12 @@ class RtpSession(
     private fun sendRtp(data: ByteArray, addr: InetAddress, port: Int) {
         val ctx = srtpSend
         val out = if (ctx == null) data else (ctx.protect(data) ?: return)
-        socket?.send(DatagramPacket(out, out.size, addr, port))
+        val t = transport
+        if (t != null) {
+            t.send(out)
+        } else {
+            socket?.send(DatagramPacket(out, out.size, addr, port))
+        }
     }
 
     // Symmetric RTP: latch onto the actual source address of received packets
@@ -160,7 +201,13 @@ class RtpSession(
 
     // RTP inactivity tracking
     @Volatile private var lastRtpReceivedTime = 0L
-    private val RTP_TIMEOUT_MS = 30_000L  // 30 seconds with no RTP = dead call
+    private val RTP_TIMEOUT_MS =
+        if (ssrc != 0L) 10_000L else 30_000L
+    // Jingle sessions (ssrc injected) use 10s: the one failure mode seen in
+    // the field is the far end's client dying on hangup before it can send
+    // session-terminate, and every extra second of timeout is a second of
+    // carrier announcement played out of the gateway's speaker.  SIP keeps
+    // 30s — a PBX may legitimately pause media during transfers.
 
     // Packet counters and audio diagnostics
     @Volatile var txPacketCount = 0L; private set
@@ -199,7 +246,7 @@ class RtpSession(
     private data class SourceConfig(val source: Int, val name: String, val rate: Int)
 
     /** G.722 carries 16 kHz audio; the G.711 codecs carry 8 kHz. */
-    private val wideband get() = payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
+    private val wideband get() = !opus && payloadType != RtpPacket.PT_PCMA && payloadType != RtpPacket.PT_PCMU
     // Silence detection thresholds — only counted during non-echo periods
     // (when decayingPlaybackRms <= echoGateThreshold) to avoid false resets
     // from incall_music echo leaking back through VOICE_CALL capture.
@@ -229,18 +276,20 @@ class RtpSession(
         stopNotified.set(false)
         Log.i(TAG, "Starting RTP session: local=$localPort remote=$remoteAddr:$remotePort pt=$payloadType")
 
-        try {
-            socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(this@RtpSession.localPort))
-                soTimeout = 100
-                receiveBufferSize = 262144
+        if (transport == null) {
+            try {
+                socket = DatagramSocket(null).apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(this@RtpSession.localPort))
+                    soTimeout = 100
+                    receiveBufferSize = 262144
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to bind RTP socket on port $localPort: ${e.message}")
+                running.set(false)
+                listener?.onRtpError("Socket bind failed: ${e.message}")
+                return
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to bind RTP socket on port $localPort: ${e.message}")
-            running.set(false)
-            listener?.onRtpError("Socket bind failed: ${e.message}")
-            return
         }
 
         if (!initAudio()) {
@@ -248,11 +297,18 @@ class RtpSession(
             return
         }
 
-        // Send initial RTP keepalive to punch NAT pinhole before audio starts
+        // Send initial RTP keepalive to punch NAT pinhole before audio starts.
+        // For opus the payload is a real encoded silence frame — a packet of
+        // zero bytes is not a valid opus packet, and a decoder that receives
+        // one before any speech can go into concealment instead of waiting.
         try {
             val remoteInet = InetAddress.getByName(remoteAddr)
-            val silence = RtpPacket(payloadType, 0, 0, txSsrc, ByteArray(160)).encode()
-            sendRtp(silence, remoteInet, remotePort)
+            val payload = if (opus) opusCodec?.encode(ByteArray(320), 160) ?: ByteArray(0)
+                          else ByteArray(160)
+            if (payload.isNotEmpty()) {
+                val silence = RtpPacket(payloadType, 0, 0, txSsrc, payload).encode()
+                sendRtp(silence, remoteInet, remotePort)
+            }
             Log.i(TAG, "Sent NAT punch-through packet to $remoteAddr:$remotePort")
         } catch (e: Exception) {
             Log.w(TAG, "NAT punch-through failed: ${e.message}")
@@ -327,9 +383,11 @@ class RtpSession(
             }
         }
 
-        // Playback rate matches codec output rate.  G.722 decodes to 16 kHz.
-        playbackRate = when (payloadType) {
-            RtpPacket.PT_PCMA, RtpPacket.PT_PCMU -> 8000
+        // Playback rate matches codec output rate.  G.722 decodes to 16 kHz;
+        // opus decodes to the 8 kHz the decoder here was built for.
+        playbackRate = when {
+            opus -> 8000
+            payloadType == RtpPacket.PT_PCMA || payloadType == RtpPacket.PT_PCMU -> 8000
             else -> 16000  // G.722
         }
 
@@ -671,7 +729,12 @@ class RtpSession(
     private fun captureInitAndLoop() {
         pcmCapture?.let { rootCaptureLoop(it); return }
 
-        val defaultRemoteInet = InetAddress.getByName(remoteAddr)
+        // The Jingle path never dials this address — media goes through the
+        // transport hook — but the silence and keepalive senders want an
+        // InetAddress on hand, so a loopback placeholder keeps DNS out of
+        // the call setup path.
+        val defaultRemoteInet = if (transport != null) InetAddress.getByName("127.0.0.1")
+            else InetAddress.getByName(remoteAddr)
 
         // Root PCM capture first where the profile asks for it — see
         // DeviceProfile.rootCapture.  tinycap can exit mid-call (the HAL
@@ -919,10 +982,12 @@ class RtpSession(
         val end = System.currentTimeMillis() + durationMs
 
         // Pre-encode silence for the negotiated codec (reused every frame)
-        val silencePayload = when (payloadType) {
-            RtpPacket.PT_PCMA -> ByteArray(160) { 0xD5.toByte() }  // A-law silence
+        val silencePayload: ByteArray = when {
+            opus -> opusCodec?.encode(ByteArray(320), 160) ?: ByteArray(0)
+            payloadType == RtpPacket.PT_PCMA -> ByteArray(160) { 0xD5.toByte() }  // A-law silence
             else -> ByteArray(160)  // G.722: zeros → near-silence
         }
+        val tsStep = if (opus) 960 else 160  // 20ms on the codec's RTP clock
 
         while (System.currentTimeMillis() < end && running.get()) {
             try {
@@ -935,7 +1000,7 @@ class RtpSession(
 
                 txSequence = (txSequence + 1) and 0xFFFF
                 txPacketCount++
-                txTimestamp += 160  // 20ms at 8000Hz RTP clock
+                txTimestamp += tsStep
             } catch (e: Exception) {
                 if (running.get()) Log.w(TAG, "Silence RTP send error: ${e.message}")
             }
@@ -1143,7 +1208,8 @@ class RtpSession(
         // Buffer: 20ms of PCM at the actual capture sample rate
         val samplesPerFrame = captureRate / 50  // 160 @ 8kHz, 320 @ 16kHz
         val pcmBuf = ByteArray(samplesPerFrame * 2)
-        val defaultRemoteInet = InetAddress.getByName(remoteAddr)
+        val defaultRemoteInet = if (transport != null) InetAddress.getByName("127.0.0.1")
+            else InetAddress.getByName(remoteAddr)
         var silenceFrameCount = 0
         // Whether this source has ever delivered audio.  The silence detector
         // answers "does this source work at all", which is only an open
@@ -1370,13 +1436,16 @@ class RtpSession(
         }
 
         // Encode based on codec and capture sample rate.
-        // G.722 expects 16 kHz PCM; if capture is 8 kHz, upsample first.
-        val encoded = when (payloadType) {
-            RtpPacket.PT_G722 -> {
+        // Opus is fed the 8 kHz PCM directly; the encoder was built at that
+        // rate and resamples internally.  G.722 expects 16 kHz PCM; if
+        // capture is 8 kHz, upsample first.
+        val encoded: ByteArray? = when {
+            opus -> opusCodec?.encode(pcmBuf, read / 2)
+            payloadType == RtpPacket.PT_G722 -> {
                 val pcm16k = if (captureRate == 8000) upsample8kTo16k(pcmBuf) else pcmBuf
                 g722Encoder.encode(pcm16k)
             }
-            RtpPacket.PT_PCMA -> {
+            payloadType == RtpPacket.PT_PCMA -> {
                 if (captureRate == 8000) PcmaCodec.encode8k(pcmBuf)
                 else PcmaCodec.encode(pcmBuf)
             }
@@ -1385,17 +1454,23 @@ class RtpSession(
                 g722Encoder.encode(pcm16k)
             }
         }
+        // A codec that refuses a frame still keeps the stream's pacing —
+        // one opus packet per 20 ms is the contract on the wire.
+        val outBytes = encoded ?: return
 
         val destAddr = latchedAddr ?: defaultRemoteInet
         val destPort = if (latchedAddr != null) latchedPort else remotePort
 
-        val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, encoded)
+        val packet = RtpPacket(payloadType, txSequence, txTimestamp, txSsrc, outBytes)
         val data = packet.encode()
         sendRtp(data, destAddr, destPort)
 
         txSequence = (txSequence + 1) and 0xFFFF
         txPacketCount++
-        txTimestamp += 160 // 20ms at 8000Hz RTP clock
+        // 20 ms on the codec's RTP clock: 8000 Hz for the telephony codecs,
+        // 48000 Hz for opus, which marks every packet at that rate whatever
+        // the rate of the PCM inside it (RFC 7587).
+        txTimestamp += if (opus) 960 else 160
     }
 
     // ── Receive: RTP recv → jitter buffer ───────────────
@@ -1404,17 +1479,30 @@ class RtpSession(
         val buf = ByteArray(4096)
         while (running.get()) {
             try {
-                val packet = DatagramPacket(buf, buf.size)
-                socket?.receive(packet) ?: break
+                val t = transport
+                var data = buf
+                var len: Int
+                if (t != null) {
+                    len = t.receive(buf, 100)
+                    if (len < 0) continue
+                } else {
+                    val packet = DatagramPacket(buf, buf.size)
+                    socket?.receive(packet) ?: break
+                    len = packet.length
 
+                    // Symmetric RTP: latch onto the actual source address
+                    if (latchedAddr == null) {
+                        latchedAddr = packet.address
+                        latchedPort = packet.port
+                        Log.i(TAG, "Symmetric RTP: latched to ${packet.address.hostAddress}:${packet.port}")
+                    }
+                }
                 // Authenticate before parsing.  A packet that fails is a
                 // forgery, a replay or a key mismatch, and none of those
                 // should reach the jitter buffer.
-                var data = buf
-                var len = packet.length
                 val ctx = srtpRecv
                 if (ctx != null) {
-                    val plain = ctx.unprotect(buf, packet.length)
+                    val plain = ctx.unprotect(data, len)
                     if (plain == null) {
                         srtpAuthFailures++
                         // Said out loud, because the symptom of dropping every
@@ -1430,13 +1518,6 @@ class RtpSession(
                     len = plain.size
                 }
                 val rtp = RtpPacket.decode(data, len) ?: continue
-
-                // Symmetric RTP: latch onto the actual source address
-                if (latchedAddr == null) {
-                    latchedAddr = packet.address
-                    latchedPort = packet.port
-                    Log.i(TAG, "Symmetric RTP: latched to ${packet.address.hostAddress}:${packet.port}")
-                }
 
                 lastRtpReceivedTime = System.currentTimeMillis()
                 rxPacketCount++
@@ -1978,11 +2059,13 @@ class RtpSession(
                     trimmedFrames++
                 }
 
-                // Decode based on codec.  G.722 outputs 16 kHz natively;
+                // Decode based on codec.  Opus comes out at the 8 kHz the
+                // decoder was built for; G.722 outputs 16 kHz natively;
                 // PCMA always decodes to 8 kHz (playbackRate==8000).
-                val pcm = when (payloadType) {
-                    RtpPacket.PT_G722 -> g722Decoder.decodeToBytes(encoded)
-                    RtpPacket.PT_PCMA -> {
+                val pcm = when {
+                    opus -> opusCodec?.decode(encoded) ?: silenceFrame
+                    payloadType == RtpPacket.PT_G722 -> g722Decoder.decodeToBytes(encoded)
+                    payloadType == RtpPacket.PT_PCMA -> {
                         if (playbackRate == 8000) PcmaCodec.decode8k(encoded)
                         else PcmaCodec.decode(encoded)
                     }

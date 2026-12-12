@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * gsm2xmpp — XMPP component SMS bridge for the GSM gateway.
+ * Copyright (C) 2026 gsm2xmpp contributors
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ */
 package com.callagent.gateway.gsm
 
 import android.annotation.SuppressLint
@@ -134,6 +144,16 @@ object GsmCallManager {
             }
             Call.STATE_DIALING, Call.STATE_CONNECTING -> {
                 Log.i(TAG, "Outgoing GSM call to $number")
+                // What the network plays while the call connects — ringback,
+                // or a carrier's announcement machine — belongs to the XMPP
+                // side if it belongs to anyone.  Jingle has no pre-answer
+                // media channel, so it cannot be relayed; mute it instead.
+                // A volume knob is not enough: on the GS201 the early-media
+                // downlink plays at full level whatever STREAM_VOICE_CALL
+                // says, while a stream mute does reach the HAL.  The mute is
+                // lifted by every later enforceVolumes (each starts with an
+                // unmute) and by restoreAudio at call end.
+                silenceEarlyAudio()
             }
             Call.STATE_ACTIVE -> {
                 Log.i(TAG, "GSM call active: $number")
@@ -220,6 +240,12 @@ object GsmCallManager {
                 configureAudioBridge()
                 listener?.onGsmCallActive(call)
             }
+            Call.STATE_DIALING, Call.STATE_CONNECTING -> {
+                // Calls can enter the dial states through this callback
+                // without ever passing through onCallAdded's when-block —
+                // the same early-media silencing applies.
+                silenceEarlyAudio()
+            }
             Call.STATE_DISCONNECTED -> {
                 lastDisconnectCause = try {
                     call.details?.disconnectCause
@@ -292,9 +318,23 @@ object GsmCallManager {
 
     /** Hang up active GSM call */
     fun hangupCall(call: Call? = activeCall) {
-        call?.let {
+        if (call != null) {
             Log.i(TAG, "Hanging up GSM call")
-            it.disconnect()
+            call.disconnect()
+            return
+        }
+        // No Call object in hand — the InCallService binding may have
+        // dropped, or the reference never latched.  TelecomManager.endCall
+        // reaches the same place through the system service and needs
+        // nothing but a context; the InCallService is one.
+        val service = inCallService
+        if (service == null) {
+            Log.w(TAG, "Hanging up GSM call — no Call object and no InCallService; nothing to hang up")
+            return
+        }
+        Log.i(TAG, "Hanging up GSM call (no Call object — TelecomManager.endCall)")
+        runCatching {
+            (service.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).endCall()
         }
     }
 
@@ -697,6 +737,24 @@ object GsmCallManager {
     fun setMonitoring(am: AudioManager, on: Boolean) {
         monitoring = on
         enforceVolumes(am)
+    }
+
+    /** Mute the handset's call stream for an outgoing call that is not
+     *  active yet.  Early media — ringback, or a carrier's intercept
+     *  announcement — arrives on the voice-call stream from the first dial
+     *  tone.  A stream mute is used rather than a volume change: the volume
+     *  knob does not govern the early-media downlink (measured on the
+     *  GS201: minimum volume, full-level announcement), it would leave a
+     *  stale setting behind if the process died mid-call, and restoreAudio
+     *  only knows one target volume.  The mute is lifted at the ACTIVE
+     *  transition — enforceVolumes begins with an unmute — and again by
+     *  restoreAudio when the call ends, so nothing here outlives the call
+     *  in any path that reaches either. */
+    private fun silenceEarlyAudio() {
+        val am = inCallService?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            am.adjustStreamVolume(AudioManager.STREAM_VOICE_CALL, AudioManager.ADJUST_MUTE, 0)
+        } catch (_: SecurityException) {}
     }
 
     /** True when the call itself plays on the speaker while snooping, so the

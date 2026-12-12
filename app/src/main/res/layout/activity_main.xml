@@ -495,13 +495,13 @@
                             android:layout_gravity="center_horizontal"
                             android:layout_marginTop="14dp"
                             android:src="@mipmap/ic_launcher"
-                            android:contentDescription="gsm2sip" />
+                            android:contentDescription="gsm2xmpp" />
 
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:gravity="center_horizontal"
-                            android:text="gsm2sip"
+                            android:text="gsm2xmpp"
                             android:textSize="16sp"
                             android:textStyle="bold"
                             android:textColor="@color/text_primary"
@@ -730,7 +730,7 @@
 
                         <TextView style="@style/CfgLabel" android:text="Component Host" />
                         <EditText android:id="@+id/etCfgXmppHost" style="@style/CfgField"
-                            android:hint="10.0.0.10" android:inputType="textUri" />
+                            android:hint="xmpp.internal" android:inputType="textUri" />
 
                         <TextView style="@style/CfgLabel" android:text="Component Port" />
                         <EditText android:id="@+id/etCfgXmppPort" style="@style/CfgField"
@@ -752,6 +752,43 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:text="Only this JID may ask the gateway to send an SMS — a federated stranger messaging your number-JIDs is refused. Every message arrives in the chat app you use for that JID."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
+                        <CheckBox
+                            android:id="@+id/cbCfgXmppCalls"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Calls over Jingle (ring Conversations)"
+                            android:buttonTint="@color/accent"
+                            android:textColor="@color/text_label"
+                            android:layout_marginTop="8dp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="A SIM call rings your chat app as a Jingle call from the caller's number-JID; calling a number-JID dials GSM. Uses DTLS-SRTP — the audio is encrypted end to end. While this is on, the SIP call bridge stays idle."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
+                        <TextView style="@style/CfgLabel" android:text="TURN Host" />
+                        <EditText android:id="@+id/etCfgTurnHost" style="@style/CfgField"
+                            android:hint="turn.example.org" android:inputType="textUri" />
+
+                        <TextView style="@style/CfgLabel" android:text="TURN Port" />
+                        <EditText android:id="@+id/etCfgTurnPort" style="@style/CfgField"
+                            android:hint="3478" android:inputType="number" />
+
+                        <TextView style="@style/CfgLabel" android:text="TURN Secret (static-auth-secret)" />
+                        <EditText android:id="@+id/etCfgTurnSecret" style="@style/CfgField"
+                            android:hint="secret" android:inputType="textPassword" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="The relay that carries call audio when the two phones are not on one network. Same secret the TURN server derives its credentials from; without it calls only work on the LAN."
                             android:textSize="12sp"
                             android:textColor="@color/text_hint"
                             android:paddingTop="6dp" />

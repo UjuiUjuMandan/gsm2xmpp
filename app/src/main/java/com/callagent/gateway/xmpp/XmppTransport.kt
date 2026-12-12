@@ -101,8 +101,22 @@ class XmppTransport(
      * failure — the distinction the caller cannot act on anyway.
      */
     fun sendIq(to: String, payload: String, timeoutMs: Long = 10_000, callback: (XmlEl?) -> Unit) {
+        sendIq(to, payload, "get", timeoutMs, null, callback)
+    }
+
+    /** Same, with the iq type chosen by the caller — session-initiate is
+     *  a 'set', and its result or error is the only delivery receipt a
+     *  Jingle offer ever gets.  [from] overrides the component domain,
+     *  which a Jingle stanza needs: it must appear to come from the
+     *  number-JID the owner is talking to, not from the bare domain. */
+    fun sendIq(
+        to: String, payload: String, type: String,
+        timeoutMs: Long = 10_000, from: String? = null,
+        callback: (XmlEl?) -> Unit
+    ) {
         val id = "g${iqSeq++}"
-        val stanza = "<iq type='get' id='$id' from='$domain' to='${to.replace("&", "&amp;").replace("'", "&apos;")}'>" +
+        val sender = (from ?: domain).replace("&", "&amp;").replace("'", "&apos;")
+        val stanza = "<iq type='$type' id='$id' from='$sender' to='${to.replace("&", "&amp;").replace("'", "&apos;")}'>" +
             payload + "</iq>"
         pendingIq[id] = Pending(callback, System.currentTimeMillis() + timeoutMs)
         if (!send(stanza)) {

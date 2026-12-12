@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * gsm2xmpp — XMPP component SMS bridge for the GSM gateway.
+ * Copyright (C) 2026 gsm2xmpp contributors
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ */
 package com.callagent.gateway.service
 
 import android.app.Notification
@@ -72,7 +82,19 @@ class GatewayService : Service() {
     private var cfgXmppSecret = ""
     private var cfgXmppOwner = ""
 
+    /** The owner's most recent full JID, resource included — learned from
+     *  their own stanzas, because Jingle iqs addressed to the bare JID
+     *  die at their server with "No module is handling this query".
+     *  Seeded from storage so a restart between their messages still
+     *  knows where to call. */
+    @Volatile private var ownerFullJid = ""
+
     @Volatile private var xmppClient: com.callagent.gateway.xmpp.XmppTransport? = null
+
+    /** The Jingle call bridge; armed only when the owner has asked for
+     *  calls over XMPP, which is also the moment SIP stops being the
+     *  bridge for anything but history. */
+    @Volatile private var jingleManager: com.callagent.gateway.xmpp.jingle.JingleManager? = null
 
     // One Signal-protocol identity for the whole bridge (see OmemoBridge):
     // loaded once, shared by every transport generation, so the owner's
@@ -279,6 +301,17 @@ class GatewayService : Service() {
         networkCallback = null
     }
 
+    /** True when the signalling channel that carries SMS and calls is up:
+     *  XMPP when it is enabled — the only mode this gateway ships in — or
+     *  the legacy SIP registration otherwise.  Everything that used to ask
+     *  `sipClient.registered` (notification text, reconnect decisions, the
+     *  "online" extra the Activity keys its pill on) must ask this instead:
+     *  in an XMPP deployment SIP never registers, and those callers kept
+     *  reading "offline, connecting" forever while SMS flowed fine. */
+    private fun channelUp(): Boolean =
+        if (cfgXmppEnabled) xmppClient?.online == true
+        else sipClient?.registered == true
+
     private fun checkNetworkChanged() {
         // Skip if no prior IP (first start handles its own init)
         if (currentLocalIp.isEmpty()) return
@@ -292,7 +325,10 @@ class GatewayService : Service() {
         val newIp = getLocalIp()
         if (newIp == "0.0.0.0") return
         val ipChanged = newIp != currentLocalIp
-        val notRegistered = sipClient?.registered != true
+        // In XMPP mode the SIP registration is irrelevant (and, with the
+        // Asterisk side decommissioned, permanently down) — only a real IP
+        // change warrants a reconnect here.  XMPP re-establishes itself.
+        val notRegistered = if (cfgXmppEnabled) false else sipClient?.registered != true
         if (ipChanged || notRegistered) {
             if (ipChanged) broadcastLog("NET: IP changed $currentLocalIp → $newIp, reconnecting")
             else broadcastLog("NET: registration lost, reconnecting")
@@ -1029,6 +1065,39 @@ class GatewayService : Service() {
         cfgXmppDomain = prefs.getString("xmpp_domain", "")?.trim().orEmpty()
         cfgXmppSecret = prefs.getString("xmpp_secret", "") ?: ""
         cfgXmppOwner = prefs.getString("xmpp_owner", "")?.trim().orEmpty()
+        ownerFullJid = prefs.getString("xmpp_owner_full", "")?.trim().orEmpty()
+
+        // Calls over Jingle: armed and disarmed here, ahead of the
+        // component-connection shortcut on purpose.  The connection's
+        // identity is host/port/domain/secret — a SAVE that only flips
+        // the call toggle or edits the TURN settings must not be
+        // swallowed by "same connection, nothing to do", or the bridge
+        // would arm on first start and never re-arm again.
+        val wantCalls = cfgXmppEnabled && prefs.getBoolean("xmpp_calls", false) &&
+            cfgXmppOwner.isNotEmpty()
+        if (wantCalls && jingleManager == null) {
+            jingleManager = com.callagent.gateway.xmpp.jingle.JingleManager(
+                this,
+                transport = { xmppClient },
+                owner = { ownerFullJid.ifEmpty { cfgXmppOwner } },
+                // SharedPreferences reads are live, not a snapshot — the
+                // TURN settings apply to the next call without a re-arm.
+                turn = {
+                    val p = com.callagent.gateway.Storage.prefs(this)
+                    val host = p.getString("turn_host", "")?.trim().orEmpty()
+                    val secret = p.getString("turn_secret", "")?.trim().orEmpty()
+                    if (host.isEmpty() || secret.isEmpty()) null
+                    else Triple(host, p.getInt("turn_port", 3478), secret)
+                },
+                logFn = { broadcastLog(it) }
+            ).also { it.start() }
+            if (prefs.getString("turn_host", "")?.trim().isNullOrEmpty()) {
+                broadcastLog("JINGLE: no TURN server configured — calls work on the LAN only")
+            }
+        } else if (!wantCalls && jingleManager != null) {
+            jingleManager?.stop()
+            jingleManager = null
+        }
 
         val live = xmppClient
         if (live != null && live.online && live.host == cfgXmppHost &&
@@ -1061,6 +1130,26 @@ class GatewayService : Service() {
             secret = cfgXmppSecret,
             listener = object : com.callagent.gateway.xmpp.XmppTransport.Listener {
                 override fun onStanza(root: com.callagent.gateway.xmpp.XmlEl) {
+                    // The owner's resource, learned from their traffic:
+                    // servers answer iq set to a bare JID with
+                    // service-unavailable ("No module is handling this
+                    // query"), so Jingle must be addressed to the full
+                    // JID or it never reaches the client at all.
+                    root.attr("from")?.let { f ->
+                        val bare = f.substringBefore('/')
+                        if (bare.equals(cfgXmppOwner, ignoreCase = true) && f.contains('/')) {
+                            if (ownerFullJid != f) {
+                                ownerFullJid = f
+                                // Persisted so a gateway restart does not
+                                // forget the resource before the owner
+                                // has spoken; any later stanza refreshes
+                                // it when their client reconnects with a
+                                // new one.
+                                com.callagent.gateway.Storage.prefs(this@GatewayService)
+                                    .edit().putString("xmpp_owner_full", f).apply()
+                            }
+                        }
+                    }
                     when (root.name) {
                         "message" -> handleXmppMessageStanza(root)
                         "iq" -> handleXmppIqStanza(root)
@@ -1071,6 +1160,23 @@ class GatewayService : Service() {
                 override fun onOnline(online: Boolean) {
                     if (online) {
                         broadcastLog("XMPP: component online — SMS now flows to $cfgXmppOwner")
+                        // The SIP-era state map below never fires in an
+                        // XMPP-only deployment, so the connect transition
+                        // has to carry its own notification update —
+                        // without it the status bar read "Connecting"
+                        // forever, online or not.
+                        updateNotification(NotifState.OK, "Connected")
+                        // Ask the owner once per session for a presence
+                        // subscription: their client then streams presence
+                        // carrying its full JID, which keeps the resource
+                        // current even when no message has arrived yet.
+                        // Jingle to a bare JID dies at their server with
+                        // "No module is handling this query".
+                        if (cfgXmppOwner.isNotEmpty()) {
+                            xmppClient?.send(
+                                "<presence from='$cfgXmppDomain' to='${xmlEscape(cfgXmppOwner)}' type='subscribe'/>"
+                            )
+                        }
                         // Whatever queued while the stream was down goes
                         // now, and any report the server never saw goes
                         // again — the same recovery the SIP registration
@@ -1088,6 +1194,7 @@ class GatewayService : Service() {
                         sendBridgePresence()
                     } else {
                         broadcastLog("XMPP: component offline")
+                        updateNotification(NotifState.WARN, "Connecting")
                         scheduleSmsRetry()
                     }
                 }
@@ -1170,6 +1277,33 @@ class GatewayService : Service() {
         val bareFrom = bareJid(from)
         if (cfgXmppOwner.isEmpty() || !bareFrom.equals(cfgXmppOwner, ignoreCase = true)) {
             Log.w(TAG, "XMPP: send request from $bareFrom is not the owner — refused")
+            return
+        }
+
+        // A jingle-message (XEP-0353) carries no body and no SMS; the
+        // whole outgoing-call dance — propose, ringing, proceed, and
+        // the session-initiate that follows — belongs to the jingle
+        // manager.
+        if (el.children.any { it.ns == com.callagent.gateway.xmpp.jingle.jingleMessageNs }) {
+            val jm = jingleManager
+            if (jm == null) {
+                // Calls disabled: a silent drop would ring nothing and
+                // leave the caller's UI on "calling" until its own
+                // patience ran out — reject ends the proposal at once.
+                val jmiEl = el.children.first { it.ns == com.callagent.gateway.xmpp.jingle.jingleMessageNs }
+                val psid = jmiEl.attr("id")
+                if (jmiEl.name == "propose" && psid != null) {
+                    xmppClient?.send(
+                        "<message type='chat' id='${java.util.UUID.randomUUID()}' " +
+                            "from='${xmlEscape(to)}' to='${xmlEscape(from)}'>" +
+                            "<reject xmlns='urn:xmpp:jingle-message:0' id='${xmlEscape(psid)}'/>" +
+                            "<store xmlns='urn:xmpp:hints'/></message>"
+                    )
+                    broadcastLog("JINGLE: propose refused — calls are disabled")
+                }
+            } else {
+                jm.onJingleMessage(el)
+            }
             return
         }
 
@@ -1305,6 +1439,37 @@ class GatewayService : Service() {
         val from = el.attr("from") ?: return
         val to = el.attr("to") ?: return
         if (type != "get" && type != "set") return    // results for our round trips are the transport's business
+        // Jingle session traffic is a call in motion; the manager owns
+        // its answers and results terminate nothing here.
+        if (type == "set" && el.childAnyNs("jingle") != null) {
+            jingleManager?.onJingleIq(el)?.let { answer -> xmppClient?.send(answer) }
+            return
+        }
+        // XEP-0215: hand the owner's client the TURN credentials it needs
+        // to relay its own media — without these it can only offer host
+        // candidates, and a call from outside the LAN has no path to us.
+        if (type == "get" &&
+            el.children.any { it.ns == "urn:xmpp:external-service:0" }
+        ) {
+            val prefs = com.callagent.gateway.Storage.prefs(this)
+            val host = prefs.getString("turn_host", "")?.trim().orEmpty()
+            val port = prefs.getInt("turn_port", 3478)
+            val secret = prefs.getString("turn_secret", "")?.trim().orEmpty()
+            val answer = if (host.isEmpty() || secret.isEmpty()) {
+                "<iq type='result' id='${xmlEscape(id)}' from='${xmlEscape(to)}' to='${xmlEscape(from)}'>" +
+                    "<services xmlns='urn:xmpp:external-service:0'/></iq>"
+            } else {
+                val (user, pass) = com.callagent.gateway.xmpp.jingle.Stun.restCredentials(secret, 3600)
+                "<iq type='result' id='${xmlEscape(id)}' from='${xmlEscape(to)}' to='${xmlEscape(from)}'>" +
+                    "<services xmlns='urn:xmpp:external-service:0'>" +
+                    "<service type='stun' host='$host' port='$port'/>" +
+                    "<service type='turn' host='$host' port='$port' transport='udp' " +
+                    "username='${xmlEscape(user)}' password='${xmlEscape(pass)}' ttl='3600'/>" +
+                    "</services></iq>"
+            }
+            xmppClient?.send(answer)
+            return
+        }
         val answer = if (type == "get") omemo?.answerIq(el) else null
         val stanza = answer
             ?: ("<iq type='error' id='${xmlEscape(id)}' from='${xmlEscape(to)}' to='${xmlEscape(from)}'>" +
@@ -1343,13 +1508,18 @@ class GatewayService : Service() {
     }
 
     /** Available presence from [jid] to the owner, status text included:
-     *  Conversations shows it under the contact's name. */
+     *  Conversations shows it under the contact's name.  The caps child
+     *  is the whole outbound-call story: an unknown ver makes the owner's
+     *  client resolve it with a disco#info query at us, and the cached
+     *  answer is what lights the call button for the number-JIDs. */
     private fun sendPresenceFrom(jid: String) {
         val x = xmppClient ?: return
         if (!x.online || cfgXmppOwner.isEmpty()) return
         x.send(
             "<presence from='${xmlEscape(jid)}' to='${xmlEscape(cfgXmppOwner)}'>" +
-                "<status>SMS bridge online</status></presence>"
+                "<status>SMS bridge online</status>" +
+                com.callagent.gateway.xmpp.OmemoBridge.capsXml() +
+                "</presence>"
         )
     }
 
@@ -1595,10 +1765,10 @@ class GatewayService : Service() {
      */
     private fun broadcastCurrentStatus() {
         val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
-        val registered = sipClient?.registered == true
+        val up = channelUp()
         val info = when {
             stopped -> "Stopped"
-            state == CallOrchestrator.BridgeState.IDLE && registered -> "SIP registered"
+            state == CallOrchestrator.BridgeState.IDLE && up -> "Connected"
             state == CallOrchestrator.BridgeState.IDLE -> "Connecting"
             else -> state.name
         }
@@ -1631,10 +1801,9 @@ class GatewayService : Service() {
             Log.i(TAG, "startGateway: already running, skipping restart")
             // Broadcast current state so the Activity picks up the live status
             val state = orchestrator?.bridgeState ?: CallOrchestrator.BridgeState.IDLE
-            val registered = sipClient?.registered == true
             val info = when (state) {
                 CallOrchestrator.BridgeState.IDLE ->
-                    if (registered) "SIP registered" else "Connected"
+                    if (channelUp()) "Connected" else "Connecting"
                 else -> state.name
             }
             broadcastStatus(state.name, info)
@@ -1808,7 +1977,10 @@ class GatewayService : Service() {
                 // pill; the log viewer showed SIP and audio lines with no
                 // record of the call they belonged to.
                 broadcastLog("CALL: ${state.name}${if (info.isBlank()) "" else " — $info"}")
-                val registered = sip.registered
+                // The XMPP component connection is the channel that makes
+                // this gateway "online"; the SIP registration only ever
+                // mattered in the Asterisk era.
+                val registered = channelUp()
 
                 // Track online time
                 if (registered && onlineSince == 0L) {
@@ -1902,7 +2074,12 @@ class GatewayService : Service() {
             }
         }
         orchestrator = orch
-        orch.start()
+        // When the Jingle bridge is armed it owns the GSM radio and the
+        // SIP bridge stays idle — two owners would both try to answer
+        // the same call, and the SIP one no longer has a client side that
+        // cares.
+        if (jingleManager == null) orch.start()
+        else broadcastLog("JINGLE: SIP call bridge idle — calls go over XMPP")
 
         sip.logListener = { msg -> broadcastLog("SIP: $msg") }
         sip.onSmsRequest = { m -> onSmsSendRequest(m) }
@@ -1940,6 +2117,8 @@ class GatewayService : Service() {
         sipClient?.stop()
         orchestrator = null
         sipClient = null
+        jingleManager?.stop()
+        jingleManager = null
         xmppClient?.stop()
         xmppClient = null
         releaseLocks()
@@ -2137,7 +2316,7 @@ class GatewayService : Service() {
             // comparing info to the literal "SIP registered", so every state
             // change carrying any other text — "GSM call ended", for one —
             // read as offline while the registration was perfectly alive.
-            putExtra("registered", sipClient?.registered == true)
+            putExtra("registered", channelUp())
             putExtra("online_since", onlineSince)
             // When the bridge came up, so the UI can show elapsed time rather
             // than time-since-it-noticed.  It only learns of a call when a

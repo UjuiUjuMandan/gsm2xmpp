@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * gsm2xmpp — XMPP component SMS bridge for the GSM gateway.
+ * Copyright (C) 2026 gsm2xmpp contributors
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ */
 package com.callagent.gateway
 
 import android.Manifest
@@ -615,6 +625,11 @@ class MainActivity : AppCompatActivity() {
         findViewById<EditText>(R.id.etCfgXmppDomain).setText(prefs.getString("xmpp_domain", ""))
         findViewById<EditText>(R.id.etCfgXmppSecret).setText(prefs.getString("xmpp_secret", ""))
         findViewById<EditText>(R.id.etCfgXmppOwner).setText(prefs.getString("xmpp_owner", ""))
+        findViewById<CheckBox>(R.id.cbCfgXmppCalls).isChecked =
+            prefs.getBoolean("xmpp_calls", false)
+        findViewById<EditText>(R.id.etCfgTurnHost).setText(prefs.getString("turn_host", ""))
+        findViewById<EditText>(R.id.etCfgTurnPort).setText(prefs.getInt("turn_port", 3478).toString())
+        findViewById<EditText>(R.id.etCfgTurnSecret).setText(prefs.getString("turn_secret", ""))
 
         // SRTP follows TLS in the UI as well as in the code.  The setting is
         // disabled rather than hidden so it is visible that audio encryption
@@ -728,6 +743,13 @@ class MainActivity : AppCompatActivity() {
         val xmppDomain = findViewById<EditText>(R.id.etCfgXmppDomain).text.toString().trim()
         val xmppSecret = findViewById<EditText>(R.id.etCfgXmppSecret).text.toString().trim()
         val xmppOwner = findViewById<EditText>(R.id.etCfgXmppOwner).text.toString().trim()
+        val xmppCalls = findViewById<CheckBox>(R.id.cbCfgXmppCalls).isChecked
+        val turnHost = findViewById<EditText>(R.id.etCfgTurnHost).text.toString().trim()
+        val turnPort = findViewById<EditText>(R.id.etCfgTurnPort).text.toString().trim().toIntOrNull() ?: 3478
+        val turnSecret = findViewById<EditText>(R.id.etCfgTurnSecret).text.toString().trim()
+        if (xmppCalls && turnHost.isEmpty()) {
+            Toast.makeText(this, "Jingle calls without a TURN server only work on the LAN", Toast.LENGTH_LONG).show()
+        }
         if (xmpp && (xmppHost.isEmpty() || xmppDomain.isEmpty() || xmppSecret.isEmpty())) {
             Toast.makeText(this, "XMPP needs host, domain and secret", Toast.LENGTH_LONG).show()
             return
@@ -766,6 +788,10 @@ class MainActivity : AppCompatActivity() {
             .putString("xmpp_domain", xmppDomain)
             .putString("xmpp_secret", xmppSecret)
             .putString("xmpp_owner", xmppOwner)
+            .putBoolean("xmpp_calls", xmppCalls)
+            .putString("turn_host", turnHost)
+            .putInt("turn_port", turnPort)
+            .putString("turn_secret", turnSecret)
             .putString("codec", codec)
             .putInt("agent_vol_step", agentVolStep)
             .apply()
