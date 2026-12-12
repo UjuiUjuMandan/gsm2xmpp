@@ -19,3 +19,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Fork licensing note (gsm2xmpp)
+
+This fork (github.com/UjuiUjuMandan/gsm2xmpp) is distributed as a whole
+under the GNU General Public License, version 3 or later
+(SPDX-License-Identifier: GPL-3.0-or-later), because the OMEMO bridge
+links against libsignal (GPLv3) and follows the wire format of
+Conversations (GPLv3).  The upstream gsm2sip project by pulpoff remains
+available under the MIT license reproduced above; the MIT text and
+copyright notice are retained as it requires, and nothing here restricts
+anyone's rights to the upstream code under its original terms.
+
+The GNU General Public License, version 3, is available at
+<https://www.gnu.org/licenses/gpl-3.0.html>.

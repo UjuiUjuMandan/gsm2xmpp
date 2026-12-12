@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/*
+ * gsm2xmpp — XMPP component SMS bridge for the GSM gateway.
+ * Copyright (C) 2026 gsm2xmpp contributors
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ */
 package com.callagent.gateway.xmpp
 
 import android.util.Xml
@@ -8,6 +18,7 @@ import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 /**
@@ -17,21 +28,28 @@ import kotlin.concurrent.thread
  * component protocol is one XML stream with one digest handshake, and a
  * library that can do it brings along an opinion about every other XMPP
  * feature we do not use.  The gateway is a component rather than a client
- * account so it owns a whole domain: every number that ever sends an SMS
- * becomes its own address, +4917098765432@jabber.example.org, and a
- * reply to that address is a reply to that sender.  A client account has
+ * account so it owns a whole domain: every phone number that ever sends
+ * an SMS becomes its own address, +4917098765432@jabber.example.org, and
+ * a reply to that address is a reply to that sender.  A client account has
  * exactly one address, which would collapse every conversation into a
  * single thread.
  *
- * What this class does not do is XMPP: no presence, no roster, no MAM,
- * no SASL.  It connects, authenticates by digest, keeps the stream open
- * with whitespace keepalives, parses <message> stanzas out of the
- * stream, and writes stanzas back.  The bridge semantics live in the
- * service, exactly as the SIP ones do in SipClient's caller.
+ * What this class does not do is XMPP semantics: no presence, no roster, no
+ * MAM, no SASL.  It connects, authenticates by digest, keeps the stream
+ * open with whitespace keepalives, parses whole stanzas out of the stream
+ * into [XmlEl] trees, and writes stanzas back — the bridge semantics, the
+ * OMEMO answering included, live in the service.
  *
  * The handshake digest is SHA-1 of the stream id followed by the secret
  * (XEP-0114 §3) — that order, not the other way round, a distinction a
  * live test on the server side has already caught once.
+ *
+ * Two parser facts, both paid for in the field.  KXmlParser's
+ * setInput(InputStream, encoding) peeks a byte even with the encoding
+ * given, so it must not be set before our own stream header is written or
+ * the handshake deadlocks.  And at END_TAG the reported depth is the
+ * closing element's own (the decrement lands on the next next()) —
+ * stanzas are recognisable at START by depth 2, at END by depth 2.
  */
 class XmppTransport(
     /** Public so the service can tell a living connection from one that
@@ -43,11 +61,12 @@ class XmppTransport(
     private val listener: Listener,
     private val log: (String) -> Unit = {}
 ) {
-    /** One inbound message, already pulled apart.  [body] is null when the
-     *  stanza carried no body — a delivery receipt, say — and such stanzas
-     *  are reported so the caller can ignore them rather than wonder. */
+    /** Everything the reader pulls a stanza apart into, and the hook for
+     *  our own iq round trips. */
     interface Listener {
-        fun onMessage(from: String, to: String, type: String, id: String, body: String?, requestsReceipt: Boolean)
+        /** One complete stanza — message, iq or presence — as a tree.
+         *  Called on the reader thread; anything slow goes elsewhere. */
+        fun onStanza(root: XmlEl)
         fun onOnline(online: Boolean)
     }
 
@@ -68,28 +87,27 @@ class XmppTransport(
      *  path again. */
     @Volatile private var backoffMs = 2000L
 
-    fun start() {
-        stopped = false
-        generation++
-        val gen = generation
-        thread(name = "xmpp-conn-$gen") { supervise(gen) }
-    }
+    // ── our own iq round trips ──────────────────────────
 
-    fun stop() {
-        stopped = true
-        generation++
-        runCatching { socket?.close() }
-        if (online) {
-            online = false
-            listener.onOnline(false)
+    private class Pending(val callback: (XmlEl?) -> Unit, val deadline: Long)
+
+    private val pendingIq = ConcurrentHashMap<String, Pending>()
+    private var iqSeq = 0
+
+    /**
+     * One iq of ours: minted id, registered callback, written to the
+     * stream.  The callback fires with the result/error stanza, or with
+     * null when the answer never comes — timeout, disconnect, send
+     * failure — the distinction the caller cannot act on anyway.
+     */
+    fun sendIq(to: String, payload: String, timeoutMs: Long = 10_000, callback: (XmlEl?) -> Unit) {
+        val id = "g${iqSeq++}"
+        val stanza = "<iq type='get' id='$id' from='$domain' to='${to.replace("&", "&amp;").replace("'", "&apos;")}'>" +
+            payload + "</iq>"
+        pendingIq[id] = Pending(callback, System.currentTimeMillis() + timeoutMs)
+        if (!send(stanza)) {
+            pendingIq.remove(id)?.callback?.invoke(null)
         }
-    }
-
-    fun retryNow() {
-        backoffMs = 2000L
-        // Closing the socket wakes the reader thread whatever it was
-        // blocked on; the supervisor then reconnects immediately.
-        runCatching { socket?.close() }
     }
 
     /** Write one complete stanza.  Falsy return means "not delivered" —
@@ -112,6 +130,31 @@ class XmppTransport(
                 false
             }
         }
+    }
+
+    fun start() {
+        stopped = false
+        generation++
+        val gen = generation
+        thread(name = "xmpp-conn-$gen") { supervise(gen) }
+    }
+
+    fun stop() {
+        stopped = true
+        generation++
+        runCatching { socket?.close() }
+        failAllPending()
+        if (online) {
+            online = false
+            listener.onOnline(false)
+        }
+    }
+
+    fun retryNow() {
+        backoffMs = 2000L
+        // Closing the socket wakes the reader thread whatever it was
+        // blocked on; the supervisor then reconnects immediately.
+        runCatching { socket?.close() }
     }
 
     // ── session plumbing ───────────────────────────────
@@ -145,12 +188,8 @@ class XmppTransport(
         val w = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
         writer = w
 
-        // Send the opening stream header before handing the input stream to
-        // the parser.  KXmlParser.setInput(InputStream, charset) peeks one
-        // character for a BOM even with the charset given, which on a socket
-        // blocks until the first byte arrives — and ejabberd sends nothing
-        // until it has seen our header.  Parser first = deadlock; header
-        // first = the parser's peek lands on the reply it is waiting for.
+        // Our header goes out before the parser touches the input: see the
+        // class comment for the peek-ahead trap this order dodges.
         w.write("<?xml version='1.0'?><stream:stream " +
             "xmlns='jabber:component:accept' " +
             "xmlns:stream='http://etherx.jabber.org/streams' to='$domain'>\n")
@@ -164,9 +203,7 @@ class XmppTransport(
         while (sid == null) {
             when (parser.next()) {
                 XmlPullParser.START_TAG ->
-                    if (parser.name == "stream") {
-                        sid = parser.getAttributeValue(null, "id")
-                    }
+                    if (parser.name == "stream") sid = parser.getAttributeValue(null, "id")
                 XmlPullParser.END_DOCUMENT ->
                     throw IOException("stream closed before header")
                 else -> {}
@@ -206,65 +243,77 @@ class XmppTransport(
                         w.flush()
                     }.onFailure { runCatching { s.close() } }
                 }
+                // The sweep rides the keepalive tick: iq answers are rare,
+                // so no point keeping a timer thread of their own.
+                sweepPending()
             }
         }
 
         readLoop(parser, gen)
+        failAllPending()   // answers to our iq cannot arrive on a dead stream
         return true
     }
 
-    /** Pull <message> stanzas out of the stream and hand them over.
-     *  Everything else — iq, presence, stream errors — is skipped: this
-     *  gateway has no use for any of it, and an unhandled iq just times
-     *  out harmlessly at the sender.  The parser maintains its own depth,
-     *  with the stream header at 1 and stanzas at 2, so children of a
-     *  stanza are identified by depth rather than by tracking a stack. */
+    /**
+     * Build an [XmlEl] tree per stanza and hand it over.  The stream header
+     * is depth 1; a stanza closes when the stack drains back to it.  Every
+     * stanza the component has an opinion about — message, iq — is routed
+     * by the service on name; whatever else appears is dropped here, after
+     * a look at pending iq round trips of our own.
+     */
     private fun readLoop(parser: XmlPullParser, gen: Int) {
-        var msgFrom = ""; var msgTo = ""; var msgType = ""; var msgId = ""
-        var inBody = false
-        var body: StringBuilder? = null
-        var requestsReceipt = false
+        val stack = ArrayList<XmlEl>()
 
         while (online && gen == generation) {
             when (parser.next()) {
-                XmlPullParser.START_TAG ->
-                    when {
-                        parser.name == "message" && parser.depth == 2 -> {
-                            msgFrom = parser.getAttributeValue(null, "from") ?: ""
-                            msgTo = parser.getAttributeValue(null, "to") ?: ""
-                            msgType = parser.getAttributeValue(null, "type") ?: "normal"
-                            msgId = parser.getAttributeValue(null, "id") ?: ""
-                            body = null
-                            requestsReceipt = false
-                        }
-                        parser.name == "body" && parser.depth == 3 -> inBody = true
-                        parser.name == "request" &&
-                            parser.namespace == "urn:xmpp:receipts" -> requestsReceipt = true
-                        else -> {}
+                XmlPullParser.START_TAG -> {
+                    val el = XmlEl(parser.name, parser.namespace)
+                    for (i in 0 until parser.attributeCount) {
+                        el.attrs[parser.getAttributeName(i)] = parser.getAttributeValue(i)
                     }
+                    stack.lastOrNull()?.children?.add(el)
+                    stack.add(el)
+                }
                 XmlPullParser.TEXT ->
-                    if (inBody) (body ?: StringBuilder().also { body = it }).append(parser.text)
-                XmlPullParser.END_TAG ->
-                    when {
-                        parser.name == "body" -> inBody = false
-                        // KXmlParser reports the closing element's own depth
-                        // at END_TAG (the decrement happens on the *next*
-                        // call), so a stanza closing is at 2, not 1 — a live
-                        // probe against the real parser class proved it, the
-                        // hard way, after every inbound owner message had
-                        // been parsed correctly and then dropped here.
-                        parser.name == "message" && parser.depth == 2 -> {
-                            val b = body?.toString()
-                            if (b != null) {
-                                listener.onMessage(msgFrom, msgTo, msgType, msgId, b, requestsReceipt)
-                            }
-                            body = null
-                        }
-                        else -> {}
+                    stack.lastOrNull()?.text?.append(parser.text)
+                XmlPullParser.END_TAG -> {
+                    if (stack.isNotEmpty()) {
+                        val el = stack.removeAt(stack.size - 1)
+                        if (stack.isEmpty()) dispatch(el)
                     }
+                }
                 XmlPullParser.END_DOCUMENT -> throw IOException("stream ended")
                 else -> {}
             }
         }
+    }
+
+    private fun dispatch(el: XmlEl) {
+        // Our own iq round trips first: a result or error carrying a
+        // pending id completes it, and nothing else in the bridge sees it.
+        if (el.name == "iq") {
+            val id = el.attr("id")
+            val type = el.attr("type")
+            if (id != null && (type == "result" || type == "error")) {
+                val p = pendingIq.remove(id)
+                if (p != null) {
+                    p.callback(el)
+                    return
+                }
+            }
+        }
+        listener.onStanza(el)
+    }
+
+    private fun sweepPending() {
+        val now = System.currentTimeMillis()
+        for ((id, p) in pendingIq) {
+            if (p.deadline < now) pendingIq.remove(id)?.callback?.invoke(null)
+        }
+    }
+
+    private fun failAllPending() {
+        for ((_, p) in pendingIq) p.callback.invoke(null)
+        pendingIq.clear()
     }
 }

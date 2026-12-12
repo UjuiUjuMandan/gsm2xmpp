@@ -11,8 +11,8 @@ android {
         applicationId = "com.callagent.gateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 460
-        versionName = "1.4.19-xmpp3"
+        versionCode = 461
+        versionName = "1.4.20-omemo"
     }
 
     // A release build is signed with the same debug key the debug build uses.
@@ -58,6 +58,10 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.constraintlayout:constraintlayout:2.1.4")
+    // OMEMO (XEP-0384, Conversations dialect): the Signal protocol primitives.
+    // Same artifact and version Conversations itself builds against, so the
+    // wire format matches by construction.
+    implementation("org.whispersystems:signal-protocol-java:2.6.2")
     testImplementation("junit:junit:4.13.2")
     // Real org.json for JVM unit tests (android.jar only has stubs).
     testImplementation("org.json:json:20231013")

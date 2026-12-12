@@ -73,6 +73,12 @@ class GatewayService : Service() {
     private var cfgXmppOwner = ""
 
     @Volatile private var xmppClient: com.callagent.gateway.xmpp.XmppTransport? = null
+
+    // One Signal-protocol identity for the whole bridge (see OmemoBridge):
+    // loaded once, shared by every transport generation, so the owner's
+    // verified fingerprint survives reconnects.
+    private var omemoStore: com.callagent.gateway.xmpp.OmemoStore? = null
+    private var omemo: com.callagent.gateway.xmpp.OmemoBridge? = null
     private var cfgPass = ""
     private var currentLocalIp = ""
 
@@ -1043,17 +1049,22 @@ class GatewayService : Service() {
             broadcastLog("XMPP: no owner JID set — send requests would all be refused")
         }
 
+        val store = omemoStore ?: com.callagent.gateway.xmpp.OmemoStore(this)
+            .also { it.load(); omemoStore = it }
+        val bridge = com.callagent.gateway.xmpp.OmemoBridge(this, store, log = { broadcastLog(it) })
+        bridge.bootstrap()
+
         val x = com.callagent.gateway.xmpp.XmppTransport(
             host = cfgXmppHost,
             port = cfgXmppPort,
             domain = cfgXmppDomain,
             secret = cfgXmppSecret,
             listener = object : com.callagent.gateway.xmpp.XmppTransport.Listener {
-                override fun onMessage(
-                    from: String, to: String, type: String, id: String,
-                    body: String?, requestsReceipt: Boolean
-                ) {
-                    handleXmppInbound(from, to, type, id, body, requestsReceipt)
+                override fun onStanza(root: com.callagent.gateway.xmpp.XmlEl) {
+                    when (root.name) {
+                        "message" -> handleXmppMessageStanza(root)
+                        "iq" -> handleXmppIqStanza(root)
+                    }
                 }
 
                 override fun onOnline(online: Boolean) {
@@ -1073,6 +1084,8 @@ class GatewayService : Service() {
             },
             log = { broadcastLog(it) }
         )
+        bridge.transport = x
+        omemo = bridge
         xmppClient = x
         x.start()
     }
@@ -1084,6 +1097,11 @@ class GatewayService : Service() {
      * account — a reply to that address is a reply to that sender, and
      * Conversations threads the conversation for free.
      *
+     * Encrypted to the owner's devices whenever a session exists, which
+     * keeps SMS content out of every server on the federated path;
+     * plaintext is the fallback, because a message the owner can read
+     * beats a lock icon with nothing under it.
+     *
      * Delivery is the write: there is no acknowledgement to wait for,
      * because ejabberd owns the recipient's queue the moment the bytes
      * are on the wire — the same contract the 202 gave the SIP path.
@@ -1091,15 +1109,30 @@ class GatewayService : Service() {
     private fun sendSmsOverXmpp(x: com.callagent.gateway.xmpp.XmppTransport, sms: PendingSms): Boolean {
         if (!x.online) return false
         val from = numberToJid(sms.from.ifEmpty { "unknown" })
+        val bridge = omemo
+        val encrypted = bridge?.encryptForUser(sms.text, cfgXmppOwner)
+        if (bridge != null && encrypted == null) {
+            broadcastLog("SMS: ${sms.id} OMEMO unavailable — sending unencrypted")
+        }
         val stanza = buildString {
             append("<message from='").append(xmlEscape(from))
             append("' to='").append(xmlEscape(cfgXmppOwner))
             append("' type='chat' id='").append(xmlEscape(sms.id))
-            append("'><body>").append(xmlEscape(sms.text))
-            append("</body></message>")
+            append("'>")
+            if (encrypted != null) append(encrypted)
+            else {
+                append("<body>").append(xmlEscape(sms.text))
+                append("</body>")
+            }
+            append("</message>")
         }
         val ok = x.send(stanza)
-        if (ok) broadcastLog("SMS: ${sms.id} from ${sms.from} sent over XMPP")
+        if (ok) {
+            broadcastLog(
+                "SMS: ${sms.id} from ${sms.from} sent over XMPP" +
+                    if (encrypted != null) " (OMEMO)" else ""
+            )
+        }
         return ok
     }
 
@@ -1109,20 +1142,56 @@ class GatewayService : Service() {
      * +4917098765432@jabber.example.org means the SMS goes to
      * 004917098765432 — and the sender must be the owner exactly, or the
      * component would happily text the world's SMS for anyone who cared
-     * to federate a stanza at it.
+     * to federate a stanza at it.  The owner check runs before any
+     * decryption for that reason: a stranger's encrypted stanza must not
+     * spend a one-time prekey finding out nobody asked.
+     *
+     * An OMEMO-encrypted message carries its text in the payload; a
+     * plaintext <body> beside an <encrypted> element is only the sender's
+     * "you got an encrypted message" hint and is never the content.
      */
-    private fun handleXmppInbound(
-        from: String, to: String, type: String, id: String,
-        body: String?, requestsReceipt: Boolean
-    ) {
-        // Stanzas with no body are receipts and markers coming back; they
-        // are not requests and must not be answered.
-        if (body.isNullOrEmpty()) return
+    private fun handleXmppMessageStanza(el: com.callagent.gateway.xmpp.XmlEl) {
+        val from = el.attr("from") ?: return
+        val to = el.attr("to") ?: return
+        val type = el.attr("type") ?: "normal"
+        val id = el.attr("id") ?: ""
         if (type != "chat" && type != "normal") return
 
         val bareFrom = bareJid(from)
         if (cfgXmppOwner.isEmpty() || !bareFrom.equals(cfgXmppOwner, ignoreCase = true)) {
             Log.w(TAG, "XMPP: send request from $bareFrom is not the owner — refused")
+            return
+        }
+
+        val encrypted = el.childAnyNs("encrypted")
+        val plaintextKickNeeded = encrypted == null
+        val text: String? = if (encrypted != null) {
+            val bridge = omemo
+            if (bridge == null) {
+                null
+            } else {
+                bridge.decryptMessage(encrypted, from) ?: run {
+                    // Undecryptable means broken or missing session — tell
+                    // the owner plainly, or the message looks swallowed.
+                    xmppClient?.send(
+                        "<message from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}' type='chat' " +
+                            "id='err-${xmlEscape(id)}'><body>✗ could not decrypt this message " +
+                            "(OMEMO session out of sync) — no SMS was sent. " +
+                            "Fetching the bridge's key again in your client's OMEMO screen may help.</body></message>"
+                    )
+                    null
+                }
+            }
+        } else {
+            el.childAnyNs("body")?.content()?.takeIf { it.isNotEmpty() }
+        }
+
+        // "" is a session-sync message the bridge just ratcheted through —
+        // silently digested, no SMS, no error.  Null beyond here means the
+        // session is genuinely broken and the owner was told.
+        if (text == null) return
+        if (text.isEmpty()) {
+            markOmemoEstablished(to)
             return
         }
 
@@ -1142,19 +1211,97 @@ class GatewayService : Service() {
         val res = acceptOutboundSms(
             id = id.ifEmpty { null },
             target = local,
-            rawText = body,
+            rawText = text,
             subIdIn = null,   // the JID carries no SIM; the default subscription sends
             slot = null
         )
+        val requestsReceipt = el.children.any { it.name == "request" }
         if (res.accepted && requestsReceipt && id.isNotEmpty()) {
             // XEP-0184: the client asked to be told the message arrived,
             // and it did — the outbox row exists, which is the same
             // promise 202 made on the SIP side.
             xmppClient?.send(
-                "<message from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}' id='$id'>" +
+                "<message from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}' id='${xmlEscape(id)}'>" +
                     "<received xmlns='urn:xmpp:receipts' id='${xmlEscape(id)}'/></message>"
             )
         }
+
+        if (res.accepted && plaintextKickNeeded) maybeOmemoKick(to)
+    }
+
+    /**
+     * One prekey-only OMEMO message to the owner, sent as the number JID
+     * they just wrote to.  Conversations digests it as a session sync:
+     * nothing is displayed, but a session for THIS conversation's JID
+     * comes to exist on the client side without any PEP fetch — which
+     * matters because the fetch path to this component domain has never
+     * once answered on the wire, while every other leg works.  The next
+     * message the owner writes to this JID can then be locked.
+     *
+     * Once per JID: a second kick would only advance the ratchet.  An
+     * established session is recorded too, so conversations the client
+     * bootstrapped itself (from our inbound prekey) are not kicked again.
+     */
+    private fun maybeOmemoKick(numberJid: String) {
+        val bridge = omemo ?: return
+        if (cfgXmppOwner.isEmpty()) return
+        val prefs = com.callagent.gateway.Storage.prefs(this)
+        val key = "xmpp_omemo_kicked"
+        val kicked = try {
+            val arr = org.json.JSONArray(prefs.getString(key, "[]") ?: "[]")
+            (0 until arr.length()).map { arr.getString(it) }.toMutableSet()
+        } catch (e: Exception) { mutableSetOf() }
+        if (numberJid in kicked) return
+        val el = try {
+            bridge.encryptForUser(null, cfgXmppOwner)
+        } catch (e: Exception) {
+            broadcastLog("OMEMO kick failed: ${e.message}")
+            null
+        } ?: return
+        val sent = xmppClient?.send(
+            "<message from='${xmlEscape(numberJid)}' to='${xmlEscape(cfgXmppOwner)}' " +
+                "type='chat' id='kick-${SmsStore.newId()}'>$el</message>"
+        ) == true
+        if (sent) {
+            kicked.add(numberJid)
+            prefs.edit().putString(key, org.json.JSONArray(kicked).toString()).apply()
+            broadcastLog("OMEMO: sent bootstrap kick for $numberJid")
+        }
+    }
+
+    /** A session for this number JID exists client-side; no kick needed. */
+    private fun markOmemoEstablished(numberJid: String) {
+        val prefs = com.callagent.gateway.Storage.prefs(this)
+        val key = "xmpp_omemo_kicked"
+        try {
+            val arr = org.json.JSONArray(prefs.getString(key, "[]") ?: "[]")
+            val set = (0 until arr.length()).map { arr.getString(it) }.toMutableSet()
+            if (set.add(numberJid))
+                prefs.edit().putString(key, org.json.JSONArray(set).toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * An iq addressed to one of our JIDs.  The OMEMO bridge answers the
+     * PEP queries it knows — device list, bundles, disco — and anything
+     * else gets a proper service-unavailable rather than silence: an
+     * unanswered iq times out at the sender as a fetch failure, which
+     * looks like a fault in the client's UI.  A clean refusal reads as
+     * "not supported", which is the truth.
+     */
+    private fun handleXmppIqStanza(el: com.callagent.gateway.xmpp.XmlEl) {
+        val type = el.attr("type") ?: return
+        val id = el.attr("id") ?: return
+        val from = el.attr("from") ?: return
+        val to = el.attr("to") ?: return
+        if (type != "get" && type != "set") return    // results for our round trips are the transport's business
+        val answer = if (type == "get") omemo?.answerIq(el) else null
+        val stanza = answer
+            ?: ("<iq type='error' id='${xmlEscape(id)}' from='${xmlEscape(to)}' to='${xmlEscape(from)}'>" +
+                "<error type='cancel'>" +
+                "<service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>" +
+                "</error></iq>")
+        xmppClient?.send(stanza)
     }
 
     /**
