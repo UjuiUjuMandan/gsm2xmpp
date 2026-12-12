@@ -710,6 +710,52 @@
                             android:textColor="@color/text_hint"
                             android:paddingTop="6dp" />
 
+                        <TextView style="@style/CfgLabel" android:text="SMS over XMPP (gsm2xmpp)" />
+                        <CheckBox
+                            android:id="@+id/cbCfgXmpp"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Send SMS as XMPP chat messages"
+                            android:buttonTint="@color/accent"
+                            android:textColor="@color/text_label"
+                            android:layout_marginTop="8dp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="The gateway connects to your XMPP server as an external component (XEP-0114) and owns a whole domain: a message from +8613800138000 arrives in your chat app from +8613800138000@domain, and a reply to that address goes out as an SMS. Calls stay on SIP."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
+                        <TextView style="@style/CfgLabel" android:text="Component Host" />
+                        <EditText android:id="@+id/etCfgXmppHost" style="@style/CfgField"
+                            android:hint="10.0.0.10" android:inputType="textUri" />
+
+                        <TextView style="@style/CfgLabel" android:text="Component Port" />
+                        <EditText android:id="@+id/etCfgXmppPort" style="@style/CfgField"
+                            android:hint="5347" android:inputType="number" />
+
+                        <TextView style="@style/CfgLabel" android:text="Component Domain" />
+                        <EditText android:id="@+id/etCfgXmppDomain" style="@style/CfgField"
+                            android:hint="jabber.example.org" android:inputType="textUri" />
+
+                        <TextView style="@style/CfgLabel" android:text="Component Secret" />
+                        <EditText android:id="@+id/etCfgXmppSecret" style="@style/CfgField"
+                            android:hint="secret" android:inputType="textPassword" />
+
+                        <TextView style="@style/CfgLabel" android:text="Owner JID" />
+                        <EditText android:id="@+id/etCfgXmppOwner" style="@style/CfgField"
+                            android:hint="you@example.org" android:inputType="textEmailAddress" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Only this JID may ask the gateway to send an SMS — a federated stranger messaging your number-JIDs is refused. Every message arrives in the chat app you use for that JID."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
                         <CheckBox
                             android:id="@+id/cbCfgCallMonitor"
                             android:layout_width="match_parent"

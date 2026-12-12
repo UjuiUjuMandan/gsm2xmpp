@@ -56,6 +56,23 @@ class GatewayService : Service() {
     private var cfgServer = ""
     private var cfgPort = 5060
     private var cfgUser = ""
+
+    // ── XMPP (gsm2xmpp) ─────────────────────────────────
+    // SMS travels as XMPP chat messages when this is configured, the
+    // gateway connected to its server as an external component
+    // (XEP-0114) so that every phone number is its own JID.  Calls stay
+    // on SIP until the Jingle bridge exists; the two live side by side
+    // and the SMS paths branch on cfgXmppEnabled, never both at once:
+    // a message delivered over one channel and retried over the other
+    // would arrive twice.
+    private var cfgXmppEnabled = false
+    private var cfgXmppHost = ""
+    private var cfgXmppPort = 5347
+    private var cfgXmppDomain = ""
+    private var cfgXmppSecret = ""
+    private var cfgXmppOwner = ""
+
+    @Volatile private var xmppClient: com.callagent.gateway.xmpp.XmppTransport? = null
     private var cfgPass = ""
     private var currentLocalIp = ""
 
@@ -295,6 +312,12 @@ class GatewayService : Service() {
         sipClient?.stop()
         orchestrator = null
         sipClient = null
+
+        // XMPP rides along: its lifecycle follows the service, not the
+        // SIP client, because it has its own reachability and its own
+        // retry.  startXmpp() is idempotent — a live connection with the
+        // same config is left alone, a changed config replaces it.
+        startXmpp()
 
         val gen = initGeneration.incrementAndGet()
         thread(name = "gateway-reconnect") {
@@ -582,9 +605,18 @@ class GatewayService : Service() {
             try {
                 val queue = SmsStore.pending(this)
                 if (queue.isEmpty()) return@thread
-                val sip = sipClient
-                if (sip == null || !sip.registered) {
-                    broadcastLog("SMS: ${queue.size} queued, waiting for registration")
+                // Which channel carries SMS: XMPP when it is configured
+                // (see startXmpp), SIP otherwise.  Never both — a message
+                // that left over one and was retried over the other would
+                // arrive twice.
+                val xmpp = if (cfgXmppEnabled) xmppClient else null
+                val sip = if (xmpp == null) sipClient else null
+                val channelUp = if (xmpp != null) xmpp.online else sip?.registered == true
+                if (!channelUp) {
+                    broadcastLog(
+                        "SMS: ${queue.size} queued, waiting for " +
+                            (if (cfgXmppEnabled) "XMPP" else "registration")
+                    )
                     scheduleSmsRetry()
                     return@thread
                 }
@@ -597,16 +629,18 @@ class GatewayService : Service() {
                 markInboxRead()
                 var failed = false
                 for (sms in queue) {
-                    val code = sendSmsOverSip(sip, sms)
-                    if (code == 200 || code == 202) {
+                    val ok = if (xmpp != null) {
+                        sendSmsOverXmpp(xmpp, sms)
+                    } else {
+                        val code = sendSmsOverSip(sip!!, sms)
+                        code == 200 || code == 202
+                    }
+                    if (ok) {
                         SmsStore.remove(this, sms.id)
-                        broadcastLog("SMS: ${sms.id} from ${sms.from} accepted ($code)")
+                        broadcastLog("SMS: ${sms.id} from ${sms.from} accepted")
                     } else {
                         SmsStore.markAttempt(this, sms.id)
-                        broadcastLog(
-                            "SMS: ${sms.id} from ${sms.from} not accepted " +
-                                "(${if (code == 0) "no response" else code.toString()}) — queued"
-                        )
+                        broadcastLog("SMS: ${sms.id} from ${sms.from} not accepted — queued")
                         failed = true
                         break   // keep order; a later one is no more likely to land
                     }
@@ -698,7 +732,57 @@ class GatewayService : Service() {
         // is not what the modem mis-decodes.  Folding it would turn a Russian,
         // Hebrew or Arabic message that would have arrived intact into a row
         // of '?', so it is sent through unchanged even with the setting on.
-        val rawText = msg.body
+        // Without an X-SMS-Id, key the message on its SIP transaction instead
+        // of minting a fresh id.  Over UDP a MESSAGE whose 202 is slow to
+        // arrive is retransmitted (0.5 s, 1 s, 2 s...) with the same Call-ID
+        // and CSeq; a fresh id per copy made every retransmission a new SMS —
+        // three texts arrived as seven from a phone on Wi-Fi power save.
+        val id = msg.header("x-sms-id")?.trim().takeUnless { it.isNullOrEmpty() }
+            ?: msg.callId?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { callId -> "sip-" + UUID.nameUUIDFromBytes("$callId ${msg.cseq}".toByteArray()) }
+
+        val res = acceptOutboundSms(
+            id, target, msg.body,
+            msg.header("x-sms-sim-sub")?.trim()?.toIntOrNull(),
+            msg.header("x-sms-sim-slot")?.trim()?.toIntOrNull()
+        )
+        return when (res.refuse) {
+            "missing" -> 400 to emptyList()
+            "permission" -> 503 to emptyList()
+            else -> 202 to res.cost
+        }
+    }
+
+    /** What [acceptOutboundSms] decided and, when accepted, what the
+     *  message costs — the SIP caller turns that into 202 headers, the
+     *  XMPP caller has nowhere to put it and only logs it. */
+    private class SmsAccept(
+        val accepted: Boolean,
+        val refuse: String = "",
+        val cost: List<String> = emptyList()
+    )
+
+    /**
+     * The wire-format-independent half of an SMS send request, shared by
+     * the SIP MESSAGE and the XMPP chat-message paths: transliteration,
+     * validation, the permission check, the idempotency key, the outbox
+     * row, the call-log entry and the dispatch.  Nothing here knows
+     * which transport the request arrived on — the id is the caller's,
+     * minted here only when it came without one, because both callers
+     * can retransmit, and a retransmission must map to one SMS.
+     */
+    private fun acceptOutboundSms(
+        id: String?, target: String, rawText: String, subIdIn: Int?, slot: Int?
+    ): SmsAccept {
+        // Reduce to ASCII before anything measures or stores the text, so the
+        // part count, the encoding and the log all describe what actually
+        // goes out rather than what the server sent.
+        //
+        // Only where that is possible, though: text in a script the 7-bit
+        // alphabet does not have goes out as UCS-2 whatever we do, and UCS-2
+        // is not what the modem mis-decodes.  Folding it would turn a Russian,
+        // Hebrew or Arabic message that would have arrived intact into a row
+        // of '?', so it is sent through unchanged even with the setting on.
         val foldToAscii = com.callagent.gateway.Storage.prefs(this)
             .getBoolean("translit_ascii", false)
         val folded =
@@ -711,47 +795,37 @@ class GatewayService : Service() {
         }
         if (target.isEmpty() || text.isEmpty()) {
             broadcastLog("SMS send refused: missing recipient or body")
-            return 400 to emptyList()
+            return SmsAccept(false, "missing")
         }
         if (!hasSendSms()) {
-            // 503 rather than 4xx: the server should try this one again once
-            // the permission is in place, not give up on it.
+            // Refused as transient rather than permanent: the sender
+            // should try this one again once the permission is in place,
+            // not give up on it.
             broadcastLog("SMS send refused: SEND_SMS not granted")
-            return 503 to emptyList()
+            return SmsAccept(false, "permission")
         }
 
-        // Without an X-SMS-Id, key the message on its SIP transaction instead
-        // of minting a fresh id.  Over UDP a MESSAGE whose 202 is slow to
-        // arrive is retransmitted (0.5 s, 1 s, 2 s...) with the same Call-ID
-        // and CSeq; a fresh id per copy made every retransmission a new SMS —
-        // three texts arrived as seven from a phone on Wi-Fi power save.
-        val id = msg.header("x-sms-id")?.trim().takeUnless { it.isNullOrEmpty() }
-            ?: msg.callId?.trim()?.takeIf { it.isNotEmpty() }
-                ?.let { callId -> "sip-" + UUID.nameUUIDFromBytes("$callId ${msg.cseq}".toByteArray()) }
-            ?: SmsStore.newId()
-        // What this message will actually cost, answered in the 202 rather
+        // What this message will actually cost, answered up front rather
         // than after the fact: one character outside GSM-7 forces the whole
         // message to UCS-2, which halves a part from 160 characters to 70 —
         // an 88-character reply that would have been one part becomes two.
         // The sender can only act on that if it is told before it commits.
         val cost = measure(text)
 
-        val existing = SmsOutbox.get(this, id)
+        val rid = id ?: SmsStore.newId()
+        val existing = SmsOutbox.get(this, rid)
         if (existing != null) {
-            // The server repeated a request whose response it did not see.
-            broadcastLog("SMS send: $id already accepted — not sending twice")
-            return 202 to cost
+            // The sender repeated a request whose response it did not see.
+            broadcastLog("SMS send: $rid already accepted — not sending twice")
+            return SmsAccept(true, cost = cost)
         }
 
-        val subId = resolveSubscription(
-            msg.header("x-sms-sim-sub")?.trim()?.toIntOrNull(),
-            msg.header("x-sms-sim-slot")?.trim()?.toIntOrNull()
-        )
+        val subId = resolveSubscription(subIdIn, slot)
         val measured = measureSms(text)
         SmsOutbox.add(
             this,
             OutboundSms(
-                id = id, to = target, text = text, subId = subId,
+                id = rid, to = target, text = text, subId = subId,
                 parts = measured?.parts ?: 0,
                 encoding = measured?.encoding ?: ""
             )
@@ -765,13 +839,13 @@ class GatewayService : Service() {
                 durationSec = 0,
                 type = CallLogStore.TYPE_SMS,
                 text = text,
-                smsId = id,
+                smsId = rid,
                 encoding = measured?.encoding ?: "",
                 parts = measured?.parts ?: 0,
                 status = "pending"
             )
         )
-        broadcastLog("SMS send: $id to $target accepted (${text.length} chars, sub=$subId)")
+        broadcastLog("SMS send: $rid to $target accepted (${text.length} chars, sub=$subId)")
 
         val intent = Intent(this, GatewayService::class.java).apply { action = ACTION_SMS_SEND }
         try {
@@ -779,7 +853,7 @@ class GatewayService : Service() {
         } catch (e: Exception) {
             Log.w(TAG, "Could not schedule SMS dispatch: ${e.message}")
         }
-        return 202 to cost
+        return SmsAccept(true, cost = cost)
     }
 
     /** How the message will go out: parts it splits into, and its encoding. */
@@ -927,6 +1001,228 @@ class GatewayService : Service() {
         }
     }
 
+    // ── XMPP bridge (gsm2xmpp) ──────────────────────────
+
+    /**
+     * Bring the component connection up with the configuration from the
+     * settings, or take it down when the settings are empty or the toggle
+     * is off.  Idempotent: a running transport with the same host, port,
+     * domain and secret is left untouched, so the reconnect paths can
+     * call this freely.
+     *
+     * XMPP carries SMS only — calls stay on SIP until the Jingle bridge
+     * exists — but it owns them completely when enabled: the flush, the
+     * send requests and the delivery reports all branch on
+     * [cfgXmppEnabled] and never fall through to SIP.
+     */
+    private fun startXmpp() {
+        val prefs = com.callagent.gateway.Storage.prefs(this)
+        cfgXmppEnabled = prefs.getBoolean("xmpp_enabled", false)
+        cfgXmppHost = prefs.getString("xmpp_host", "")?.trim().orEmpty()
+        cfgXmppPort = prefs.getInt("xmpp_port", 5347)
+        cfgXmppDomain = prefs.getString("xmpp_domain", "")?.trim().orEmpty()
+        cfgXmppSecret = prefs.getString("xmpp_secret", "") ?: ""
+        cfgXmppOwner = prefs.getString("xmpp_owner", "")?.trim().orEmpty()
+
+        val live = xmppClient
+        if (live != null && live.online && live.host == cfgXmppHost &&
+            live.port == cfgXmppPort && live.domain == cfgXmppDomain
+        ) {
+            return
+        }
+        live?.stop()
+        xmppClient = null
+
+        if (!cfgXmppEnabled ||
+            cfgXmppHost.isEmpty() || cfgXmppDomain.isEmpty() || cfgXmppSecret.isEmpty()
+        ) {
+            if (cfgXmppEnabled) broadcastLog("XMPP: enabled but host, domain or secret is missing")
+            return
+        }
+        if (cfgXmppOwner.isEmpty()) {
+            broadcastLog("XMPP: no owner JID set — send requests would all be refused")
+        }
+
+        val x = com.callagent.gateway.xmpp.XmppTransport(
+            host = cfgXmppHost,
+            port = cfgXmppPort,
+            domain = cfgXmppDomain,
+            secret = cfgXmppSecret,
+            listener = object : com.callagent.gateway.xmpp.XmppTransport.Listener {
+                override fun onMessage(
+                    from: String, to: String, type: String, id: String,
+                    body: String?, requestsReceipt: Boolean
+                ) {
+                    handleXmppInbound(from, to, type, id, body, requestsReceipt)
+                }
+
+                override fun onOnline(online: Boolean) {
+                    if (online) {
+                        broadcastLog("XMPP: component online — SMS now flows to $cfgXmppOwner")
+                        // Whatever queued while the stream was down goes
+                        // now, and any report the server never saw goes
+                        // again — the same recovery the SIP registration
+                        // triggers.
+                        flushSmsQueue("xmpp online")
+                        sweepOutboxReports()
+                    } else {
+                        broadcastLog("XMPP: component offline")
+                        scheduleSmsRetry()
+                    }
+                }
+            },
+            log = { broadcastLog(it) }
+        )
+        xmppClient = x
+        x.start()
+    }
+
+    /**
+     * One queued inbound SMS as one chat message from a JID that belongs
+     * to the sender alone: +4917098765432@jabber.example.org.  That is
+     * the whole reason the gateway is a component rather than a client
+     * account — a reply to that address is a reply to that sender, and
+     * Conversations threads the conversation for free.
+     *
+     * Delivery is the write: there is no acknowledgement to wait for,
+     * because ejabberd owns the recipient's queue the moment the bytes
+     * are on the wire — the same contract the 202 gave the SIP path.
+     */
+    private fun sendSmsOverXmpp(x: com.callagent.gateway.xmpp.XmppTransport, sms: PendingSms): Boolean {
+        if (!x.online) return false
+        val from = numberToJid(sms.from.ifEmpty { "unknown" })
+        val stanza = buildString {
+            append("<message from='").append(xmlEscape(from))
+            append("' to='").append(xmlEscape(cfgXmppOwner))
+            append("' type='chat' id='").append(xmlEscape(sms.id))
+            append("'><body>").append(xmlEscape(sms.text))
+            append("</body></message>")
+        }
+        val ok = x.send(stanza)
+        if (ok) broadcastLog("SMS: ${sms.id} from ${sms.from} sent over XMPP")
+        return ok
+    }
+
+    /**
+     * A chat message arriving over the component stream: the owner asking
+     * for an SMS to be sent.  The recipient is the JID's local part —
+     * +4917098765432@jabber.example.org means the SMS goes to
+     * 004917098765432 — and the sender must be the owner exactly, or the
+     * component would happily text the world's SMS for anyone who cared
+     * to federate a stanza at it.
+     */
+    private fun handleXmppInbound(
+        from: String, to: String, type: String, id: String,
+        body: String?, requestsReceipt: Boolean
+    ) {
+        // Stanzas with no body are receipts and markers coming back; they
+        // are not requests and must not be answered.
+        if (body.isNullOrEmpty()) return
+        if (type != "chat" && type != "normal") return
+
+        val bareFrom = bareJid(from)
+        if (cfgXmppOwner.isEmpty() || !bareFrom.equals(cfgXmppOwner, ignoreCase = true)) {
+            Log.w(TAG, "XMPP: send request from $bareFrom is not the owner — refused")
+            return
+        }
+
+        val local = to.substringBefore('@').trim()
+        val target = local.removePrefix("+")
+        if (target.length < 3 || target.any { !it.isDigit() }) {
+            // Anything the owner sends to the bare domain is a chance to
+            // say how the bridge works rather than a silent drop.
+            xmppClient?.send(
+                "<message from='$cfgXmppDomain' to='${xmlEscape(bareFrom)}' type='chat' id='err-${xmlEscape(id)}'>" +
+                    "<body>To send an SMS, address the message to +&lt;number&gt;@$cfgXmppDomain" +
+                    " — e.g. +8613800138000@$cfgXmppDomain</body></message>"
+            )
+            return
+        }
+
+        val res = acceptOutboundSms(
+            id = id.ifEmpty { null },
+            target = local,
+            rawText = body,
+            subIdIn = null,   // the JID carries no SIM; the default subscription sends
+            slot = null
+        )
+        if (res.accepted && requestsReceipt && id.isNotEmpty()) {
+            // XEP-0184: the client asked to be told the message arrived,
+            // and it did — the outbox row exists, which is the same
+            // promise 202 made on the SIP side.
+            xmppClient?.send(
+                "<message from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}' id='$id'>" +
+                    "<received xmlns='urn:xmpp:receipts' id='${xmlEscape(id)}'/></message>"
+            )
+        }
+    }
+
+    /**
+     * Delivery reports, the XMPP way.  A delivered SMS becomes an XEP-0184
+     * receipt for the stanza that ordered it — the sender's client turns
+     * that into the checkmark itself, which is what a report is for.
+     * Failures cannot be a receipt, so they are a message from the same
+     * JID the SMS went to, with the reason.  "submitted" has no XMPP
+     * counterpart worth the noise and is swallowed.
+     *
+     * The receipt id is the outbox id, which for XMPP-originated messages
+     * was the originating stanza's id — so the checkmark lands on the
+     * exact message the owner sent.
+     */
+    private fun sendXmppReport(sms: OutboundSms, event: String): Boolean {
+        val x = xmppClient
+        if (x == null || !x.online) {
+            broadcastLog("SMS report $event for ${sms.id} deferred — XMPP offline")
+            return false
+        }
+        val from = numberToJid("+${sms.to.removePrefix("+")}")
+        when (event) {
+            "delivered" -> {
+                val ok = x.send(
+                    "<message from='${xmlEscape(from)}' to='${xmlEscape(cfgXmppOwner)}' " +
+                        "id='r-${xmlEscape(sms.id)}'>" +
+                        "<received xmlns='urn:xmpp:receipts' id='${xmlEscape(sms.id)}'/></message>"
+                )
+                if (ok) broadcastLog("SMS report delivered for ${sms.id}")
+                return ok
+            }
+            "failed", "undelivered" -> {
+                val reason = sms.lastError.ifEmpty { sms.status }.ifEmpty { event }
+                val ok = x.send(
+                    "<message from='${xmlEscape(from)}' to='${xmlEscape(cfgXmppOwner)}' " +
+                        "type='chat' id='r-${xmlEscape(sms.id)}'><body>✗ not delivered: " +
+                        "${xmlEscape(reason)}</body></message>"
+                )
+                return ok
+            }
+            else -> return true   // "submitted" — nothing worth a message
+        }
+    }
+
+    /** A phone number as a JID in the component's domain.  Alphanumeric
+     *  senders (a bank's name, say) are kept verbatim where the JID
+     *  grammar allows them and folded where it does not. */
+    private fun numberToJid(number: String): String {
+        val local = number.trim()
+            .map { c -> if (c.isLetterOrDigit() || c in ".-_+") c else '_' }
+            .joinToString("")
+            .ifEmpty { "unknown" }
+        return "$local@$cfgXmppDomain"
+    }
+
+    /** XML-escape a body or attribute value; stanzas are built as strings,
+     *  the same as the SIP messages are, so the escaping lives next to
+     *  the building. */
+    private fun xmlEscape(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("'", "&apos;")
+        .replace("\"", "&quot;")
+
+    /** The bare JID: strip the resource if there is one. */
+    private fun bareJid(jid: String): String = jid.substringBefore('/')
+
     /**
      * The gateway's own number for the SIM that carried this message.
      *
@@ -994,6 +1290,10 @@ class GatewayService : Service() {
 
     /** One report, as a SIP MESSAGE with a JSON body. */
     private fun sendSmsReport(sms: OutboundSms, event: String): Boolean {
+        // The report follows the channel the request came in on, which for
+        // a configured XMPP bridge is XMPP even when SIP happens to be
+        // registered too.
+        if (cfgXmppEnabled) return sendXmppReport(sms, event)
         val sip = sipClient
         if (sip == null || !sip.registered) {
             broadcastLog("SMS report $event for ${sms.id} deferred — not registered")
@@ -1167,6 +1467,7 @@ class GatewayService : Service() {
         cfgPort = port
         cfgUser = username
         cfgPass = password
+        startXmpp()
 
         notifStatusText = "Connecting"
         goForeground(buildNotification(NotifState.WARN, "Connecting"))
@@ -1411,6 +1712,8 @@ class GatewayService : Service() {
         sipClient?.stop()
         orchestrator = null
         sipClient = null
+        xmppClient?.stop()
+        xmppClient = null
         releaseLocks()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

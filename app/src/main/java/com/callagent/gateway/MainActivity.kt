@@ -608,6 +608,14 @@ class MainActivity : AppCompatActivity() {
         cbTls.isChecked = prefs.getBoolean("sip_tls", false)
         cbSrtp.isChecked = prefs.getBoolean("srtp_enabled", false)
 
+        findViewById<CheckBox>(R.id.cbCfgXmpp).isChecked =
+            prefs.getBoolean("xmpp_enabled", false)
+        findViewById<EditText>(R.id.etCfgXmppHost).setText(prefs.getString("xmpp_host", ""))
+        findViewById<EditText>(R.id.etCfgXmppPort).setText(prefs.getInt("xmpp_port", 5347).toString())
+        findViewById<EditText>(R.id.etCfgXmppDomain).setText(prefs.getString("xmpp_domain", ""))
+        findViewById<EditText>(R.id.etCfgXmppSecret).setText(prefs.getString("xmpp_secret", ""))
+        findViewById<EditText>(R.id.etCfgXmppOwner).setText(prefs.getString("xmpp_owner", ""))
+
         // SRTP follows TLS in the UI as well as in the code.  The setting is
         // disabled rather than hidden so it is visible that audio encryption
         // exists and what it depends on -- a hidden control just looks like a
@@ -714,6 +722,16 @@ class MainActivity : AppCompatActivity() {
         // Stored as asked for, but only ever acted on with TLS — so turning
         // TLS off and on again does not silently lose the audio setting.
         val srtp = findViewById<CheckBox>(R.id.cbCfgSrtp).isChecked
+        val xmpp = findViewById<CheckBox>(R.id.cbCfgXmpp).isChecked
+        val xmppHost = findViewById<EditText>(R.id.etCfgXmppHost).text.toString().trim()
+        val xmppPort = findViewById<EditText>(R.id.etCfgXmppPort).text.toString().trim().toIntOrNull() ?: 5347
+        val xmppDomain = findViewById<EditText>(R.id.etCfgXmppDomain).text.toString().trim()
+        val xmppSecret = findViewById<EditText>(R.id.etCfgXmppSecret).text.toString().trim()
+        val xmppOwner = findViewById<EditText>(R.id.etCfgXmppOwner).text.toString().trim()
+        if (xmpp && (xmppHost.isEmpty() || xmppDomain.isEmpty() || xmppSecret.isEmpty())) {
+            Toast.makeText(this, "XMPP needs host, domain and secret", Toast.LENGTH_LONG).show()
+            return
+        }
         val agentVolStep = findViewById<SeekBar>(R.id.sbCfgAgentVolume).progress - 3
         val codec = when (findViewById<RadioGroup>(R.id.rgCfgCodec).checkedRadioButtonId) {
             R.id.rbCodecG711 -> "g711"
@@ -742,6 +760,12 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("call_monitor", callMonitor)
             .putBoolean("sip_tls", tls)
             .putBoolean("srtp_enabled", srtp)
+            .putBoolean("xmpp_enabled", xmpp)
+            .putString("xmpp_host", xmppHost)
+            .putInt("xmpp_port", xmppPort)
+            .putString("xmpp_domain", xmppDomain)
+            .putString("xmpp_secret", xmppSecret)
+            .putString("xmpp_owner", xmppOwner)
             .putString("codec", codec)
             .putInt("agent_vol_step", agentVolStep)
             .apply()
@@ -752,6 +776,7 @@ class MainActivity : AppCompatActivity() {
                 "srtp=${if (srtp && tls) "on" else "off"}, " +
                 "ascii=${if (translit) "on" else "off"}, " +
                 "monitor=${if (callMonitor) "on" else "off"}, " +
+                "xmpp=${if (xmpp) "on" else "off"}, " +
                     "agent volume ${if (agentVolStep > 0) "+$agentVolStep" else "$agentVolStep"})"
         )
         Toast.makeText(this, "Saved — reconnecting", Toast.LENGTH_SHORT).show()
