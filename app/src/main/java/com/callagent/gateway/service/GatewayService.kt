@@ -1100,9 +1100,21 @@ class GatewayService : Service() {
         }
 
         val live = xmppClient
-        if (live != null && live.online && live.host == cfgXmppHost &&
+        // The enabled check is part of identity: unchecking SMS-as-XMPP
+        // in Settings has to tear the live connection down, not "reuse"
+        // it — the shortcut once stamped "Connected" over a channel the
+        // user had just switched off.
+        if (cfgXmppEnabled && live != null && live.online && live.host == cfgXmppHost &&
             live.port == cfgXmppPort && live.domain == cfgXmppDomain
         ) {
+            // Reused, not restarted — onOnline will not fire again, and
+            // the reconnect that led here has already stamped the status
+            // bar "Connecting".  Restore it to what is actually true —
+            // and broadcast it too, or a live MainActivity's pill keeps
+            // the "STARTING" the reconnect broadcast and never turns
+            // green until the Activity is reopened.
+            updateNotification(NotifState.OK, "Connected")
+            broadcastCurrentStatus()
             return
         }
         live?.stop()
@@ -1166,6 +1178,11 @@ class GatewayService : Service() {
                         // without it the status bar read "Connecting"
                         // forever, online or not.
                         updateNotification(NotifState.OK, "Connected")
+                        // Same for the Activity's pill: the reconnect
+                        // that preceded this broadcast "STARTING", and
+                        // without a broadcast here a live MainActivity
+                        // stays yellow until it is reopened.
+                        broadcastCurrentStatus()
                         // Ask the owner once per session for a presence
                         // subscription: their client then streams presence
                         // carrying its full JID, which keeps the resource
@@ -1195,6 +1212,7 @@ class GatewayService : Service() {
                     } else {
                         broadcastLog("XMPP: component offline")
                         updateNotification(NotifState.WARN, "Connecting")
+                        broadcastCurrentStatus()
                         scheduleSmsRetry()
                     }
                 }
@@ -1227,8 +1245,15 @@ class GatewayService : Service() {
         if (!x.online) return false
         val from = numberToJid(sms.from.ifEmpty { "unknown" })
         val bridge = omemo
-        val encrypted = bridge?.encryptForUser(sms.text, cfgXmppOwner)
-        if (bridge != null && encrypted == null) {
+        // Outbound OMEMO is opt-in (Settings → Encrypt inbound SMS to
+        // owner): read live so a flip applies to the next message without
+        // a reconnect.  Default off — plaintext between gateway and owner,
+        // which also makes the leg readable when debugging a broken
+        // session.
+        val wantOmemo = com.callagent.gateway.Storage.prefs(this)
+            .getBoolean("xmpp_omemo_out", false)
+        val encrypted = if (wantOmemo) bridge?.encryptForUser(sms.text, cfgXmppOwner) else null
+        if (wantOmemo && bridge != null && encrypted == null) {
             broadcastLog("SMS: ${sms.id} OMEMO unavailable — sending unencrypted")
         }
         val stanza = buildString {

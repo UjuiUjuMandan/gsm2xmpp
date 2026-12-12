@@ -627,6 +627,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<EditText>(R.id.etCfgXmppOwner).setText(prefs.getString("xmpp_owner", ""))
         findViewById<CheckBox>(R.id.cbCfgXmppCalls).isChecked =
             prefs.getBoolean("xmpp_calls", false)
+        findViewById<CheckBox>(R.id.cbCfgXmppOmemo).isChecked =
+            prefs.getBoolean("xmpp_omemo_out", false)
         findViewById<EditText>(R.id.etCfgTurnHost).setText(prefs.getString("turn_host", ""))
         findViewById<EditText>(R.id.etCfgTurnPort).setText(prefs.getInt("turn_port", 3478).toString())
         findViewById<EditText>(R.id.etCfgTurnSecret).setText(prefs.getString("turn_secret", ""))
@@ -744,6 +746,7 @@ class MainActivity : AppCompatActivity() {
         val xmppSecret = findViewById<EditText>(R.id.etCfgXmppSecret).text.toString().trim()
         val xmppOwner = findViewById<EditText>(R.id.etCfgXmppOwner).text.toString().trim()
         val xmppCalls = findViewById<CheckBox>(R.id.cbCfgXmppCalls).isChecked
+        val xmppOmemo = findViewById<CheckBox>(R.id.cbCfgXmppOmemo).isChecked
         val turnHost = findViewById<EditText>(R.id.etCfgTurnHost).text.toString().trim()
         val turnPort = findViewById<EditText>(R.id.etCfgTurnPort).text.toString().trim().toIntOrNull() ?: 3478
         val turnSecret = findViewById<EditText>(R.id.etCfgTurnSecret).text.toString().trim()
@@ -789,6 +792,7 @@ class MainActivity : AppCompatActivity() {
             .putString("xmpp_secret", xmppSecret)
             .putString("xmpp_owner", xmppOwner)
             .putBoolean("xmpp_calls", xmppCalls)
+            .putBoolean("xmpp_omemo_out", xmppOmemo)
             .putString("turn_host", turnHost)
             .putInt("turn_port", turnPort)
             .putString("turn_secret", turnSecret)
@@ -803,6 +807,7 @@ class MainActivity : AppCompatActivity() {
                 "ascii=${if (translit) "on" else "off"}, " +
                 "monitor=${if (callMonitor) "on" else "off"}, " +
                 "xmpp=${if (xmpp) "on" else "off"}, " +
+                    "omemo-out=${if (xmppOmemo) "on" else "off"}, " +
                     "agent volume ${if (agentVolStep > 0) "+$agentVolStep" else "$agentVolStep"})"
         )
         Toast.makeText(this, "Saved — reconnecting", Toast.LENGTH_SHORT).show()
@@ -838,13 +843,15 @@ class MainActivity : AppCompatActivity() {
     private fun updateHomeCall(state: String, info: String) {
         if (!::homeCallCard.isInitialized) return
 
-        // "Online" means registered, not merely running: while connecting or
-        // retrying the gateway cannot take a call, and the pill should say so
-        // — it is also the tap target for a manual retry.
+        // "Online" means the signalling channel is up — the registered
+        // extra, which follows XMPP when XMPP is enabled and the SIP
+        // registration otherwise.  The state string alone must not
+        // decide: in XMPP mode the legacy SIP leg keeps broadcasting
+        // "STARTING" on its endless registration retries, and a state
+        // match here painted the pill yellow forever while SMS flowed.
         val online = when (state) {
-            "STOPPED", "ERROR", "STARTING" -> false
-            "IDLE" -> sipRegistered
-            else -> true            // any call state means registration held
+            "STOPPED" -> false
+            else -> sipRegistered
         }
         gatewayOnline = online
         // The globe is the old Online/Offline pill as an icon, so the header

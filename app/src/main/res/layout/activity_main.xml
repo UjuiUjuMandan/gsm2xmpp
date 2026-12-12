@@ -773,6 +773,23 @@
                             android:textColor="@color/text_hint"
                             android:paddingTop="6dp" />
 
+                        <CheckBox
+                            android:id="@+id/cbCfgXmppOmemo"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Encrypt inbound SMS to owner (OMEMO)"
+                            android:buttonTint="@color/accent"
+                            android:textColor="@color/text_label"
+                            android:layout_marginTop="8dp" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Off (default): the SMS the SIM receives leaves the gateway as readable text — disroot and every hop in between see it. On: each SMS is OMEMO-encrypted to every device of the owner. Applies to the next message without a reconnect. Your own messages to the gateway are decrypted either way."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
                         <TextView style="@style/CfgLabel" android:text="TURN Host" />
                         <EditText android:id="@+id/etCfgTurnHost" style="@style/CfgField"
                             android:hint="turn.example.org" android:inputType="textUri" />
