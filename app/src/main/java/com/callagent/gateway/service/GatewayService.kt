@@ -1064,6 +1064,7 @@ class GatewayService : Service() {
                     when (root.name) {
                         "message" -> handleXmppMessageStanza(root)
                         "iq" -> handleXmppIqStanza(root)
+                        "presence" -> handleXmppPresenceStanza(root)
                     }
                 }
 
@@ -1076,6 +1077,15 @@ class GatewayService : Service() {
                         // triggers.
                         flushSmsQueue("xmpp online")
                         sweepOutboxReports()
+                        // Presence: the owner's client shows every JID it
+                        // has seen available presence from as online, and a
+                        // bridge that always looks offline reads as broken.
+                        // Directed presence needs no roster on either side
+                        // — it is delivered because it is addressed.
+                        // Re-sent on every connect, the only moment the
+                        // client could have missed one; going offline there
+                        // is nothing left to say it with.
+                        sendBridgePresence()
                     } else {
                         broadcastLog("XMPP: component offline")
                         scheduleSmsRetry()
@@ -1302,6 +1312,77 @@ class GatewayService : Service() {
                 "<service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/>" +
                 "</error></iq>")
         xmppClient?.send(stanza)
+    }
+
+    // ── presence: looking alive, the cheogram way ────────
+
+    /**
+     * Every JID the bridge has ever spoken for in front of the owner:
+     * the component's own domain plus one per phone number with a
+     * conversation behind it.  Presence from the whole infinite number
+     * space cannot be sent, and would be noise anyway — the client only
+     * ever displays the JIDs it has threads with.
+     *
+     * The number set is the OMEMO-kick ledger, which by now records every
+     * conversation the owner has written to, crossed with the call log's
+     * numbers for conversations the owner has only ever received.
+     */
+    private fun knownBridgeJids(): List<String> {
+        val jids = mutableSetOf(cfgXmppDomain)
+        val prefs = com.callagent.gateway.Storage.prefs(this)
+        try {
+            val arr = org.json.JSONArray(prefs.getString("xmpp_omemo_kicked", "[]") ?: "[]")
+            (0 until arr.length()).forEach { jids.add(arr.getString(it)) }
+        } catch (_: Exception) {}
+        try {
+            CallLogStore.getEntries(this).forEach { e ->
+                if (e.number.isNotEmpty()) jids.add(numberToJid(e.number))
+            }
+        } catch (_: Exception) {}
+        return jids.toList()
+    }
+
+    /** Available presence from [jid] to the owner, status text included:
+     *  Conversations shows it under the contact's name. */
+    private fun sendPresenceFrom(jid: String) {
+        val x = xmppClient ?: return
+        if (!x.online || cfgXmppOwner.isEmpty()) return
+        x.send(
+            "<presence from='${xmlEscape(jid)}' to='${xmlEscape(cfgXmppOwner)}'>" +
+                "<status>SMS bridge online</status></presence>"
+        )
+    }
+
+    private fun sendBridgePresence() {
+        knownBridgeJids().forEach { sendPresenceFrom(it) }
+    }
+
+    /**
+     * The owner's client is asking about one of our JIDs or asking to
+     * watch it.  Probes are answered with available presence — a probe
+     * is exactly "tell me their status without a subscription".  A
+     * subscribe request is approved on the spot and mirrored back, so
+     * adding a number JID to the roster in the client works with one
+     * tap and both directions of presence flow from then on.
+     */
+    private fun handleXmppPresenceStanza(el: com.callagent.gateway.xmpp.XmlEl) {
+        val from = el.attr("from") ?: return
+        val to = el.attr("to") ?: return
+        val type = el.attr("type") ?: ""
+        val bareFrom = bareJid(from)
+        if (cfgXmppOwner.isEmpty() || !bareFrom.equals(cfgXmppOwner, ignoreCase = true)) return
+        when (type) {
+            "probe" -> sendPresenceFrom(to)
+            "subscribe" -> {
+                val x = xmppClient ?: return
+                x.send("<presence type='subscribed' from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}'/>")
+                x.send("<presence type='subscribe' from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}'/>")
+                sendPresenceFrom(to)
+            }
+            "unsubscribe" ->
+                xmppClient?.send("<presence type='unsubscribed' from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}'/>")
+            else -> {}    // the owner's own presence or an ack — nothing to do
+        }
     }
 
     /**
