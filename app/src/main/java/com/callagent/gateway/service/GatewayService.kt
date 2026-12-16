@@ -1888,7 +1888,12 @@ class GatewayService : Service() {
 
         val prefs = com.callagent.gateway.Storage.prefs(this)
         val server = intent?.getStringExtra(EXTRA_SERVER) ?: prefs.getString("server", "callagent.pro") ?: ""
-        val port = intent?.getIntExtra(EXTRA_PORT, 5060) ?: prefs.getInt("port", 5060)
+        // getExtra-trap: getIntExtra returns its default when the extra is
+        // absent, never null — so the old `?: prefs` never fired and every
+        // restart without intent extras silently used 5060, whatever the
+        // saved port was.  -1 + takeIf distinguishes "not passed" for real.
+        val port = intent?.getIntExtra(EXTRA_PORT, -1)?.takeIf { it > 0 }
+            ?: prefs.getInt("port", 5060)
         val username = intent?.getStringExtra(EXTRA_USER) ?: prefs.getString("user", "") ?: ""
         val password = intent?.getStringExtra(EXTRA_PASS) ?: prefs.getString("pass", "") ?: ""
 
