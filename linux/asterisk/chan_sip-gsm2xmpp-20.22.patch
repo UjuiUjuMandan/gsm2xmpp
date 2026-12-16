@@ -1,0 +1,100 @@
+--- chan_sip.c.orig-keepalive	2026-12-16 20:43:43.656000318 +0800
++++ chan_sip.c	2026-12-16 23:31:45.464003560 +0800
+@@ -3164,6 +3164,31 @@
+ 
+ 			req.socket.tcptls_session = tcptls_session;
+ 			req.socket.ws_session = NULL;
++			/* RFC 5626 4.4.1 keepalive: a burst of bare CRLFs is a
++			 * liveness probe, not a request. check_message_integrity()
++			 * stamps it MESSAGE_INVALID for want of a Content-Length, so
++			 * parse_request() would drop it with a warning and the probing
++			 * client (belle-sip) would sit out its 10 s pong timeout,
++			 * decide the connection is dead, and close it mid-dialog --
++			 * taking every later BYE with it. Answer with the single CRLF
++			 * the scheme prescribes and keep reading. */
++			{
++				const char *p = ast_str_buffer(req.data);
++				size_t i, n = ast_str_strlen(req.data);
++				int only_crlf = n > 0;
++				for (i = 0; i < n; i++) {
++					if (p[i] != '\r' && p[i] != '\n') {
++						only_crlf = 0;
++						break;
++					}
++				}
++				if (only_crlf) {
++					if (ast_iostream_write(tcptls_session->stream, "\r\n", 2) < 0) {
++						goto cleanup;
++					}
++					continue;
++				}
++			}
+ 			handle_request_do(&req, &tcptls_session->remote_address);
+ 		}
+ 
+@@ -14423,12 +14448,32 @@
+  * \param req The request that triggered the creation of a Contact header.
+  * \param incoming Indicates if the Contact header is being created for a response to an incoming request
+  */
++/* gsm2xmpp patch helper: true when ourip is 127.0.0.0/8, whether stored
++ * as a plain IPv4 sockaddr or an IPv4-mapped IPv6 one (::ffff:127.0.0.1),
++ * which is how the dual-stack socket hands back loopback peers. */
++static int ourip_is_loopback(const struct ast_sockaddr *a)
++{
++	struct ast_sockaddr mapped;
++	const struct ast_sockaddr *v4 = a;
++
++	if (!ast_sockaddr_is_ipv4(a)) {
++		if (!ast_sockaddr_is_ipv4_mapped(a)
++			|| ast_sockaddr_ipv4_mapped(a, &mapped) == 0) {
++			return 0;
++		}
++		v4 = &mapped;
++	}
++
++	return (ntohl(((const struct sockaddr_in *)&v4->ss)->sin_addr.s_addr) >> 24) == 127;
++}
++
+ static void build_contact(struct sip_pvt *p, struct sip_request *req, int incoming)
+ {
+ 	char tmp[SIPBUFSIZE];
+ 	char *user = ast_uri_encode(p->exten, tmp, sizeof(tmp), ast_uri_sip_user);
+ 	int use_sips;
+ 	char *transport = ast_strdupa(sip_get_transport(p->socket.type));
++	char host[SIPBUFSIZE/2];
+ 
+ 	if (incoming) {
+ 		use_sips = uas_sips_contact(req);
+@@ -14436,14 +14481,30 @@
+ 		use_sips = uac_sips_contact(req);
+ 	}
+ 
++	/* gsm2xmpp patch: when externhost is configured, advertise the NAME in
++	 * our Contact instead of a resolved address, except on loopback legs
++	 * (the co-located gsm2sip app must keep sending its in-dialog requests
++	 * to the local socket). A name lets each peer resolve it in its own
++	 * network context: LAN clients hit the split-horizon AAAA (NAT64 via
++	 * jool) and reuse their existing TLS channel for in-dialog requests
++	 * (BYE after hangup must not open a new cross-WLAN TCP connection,
++	 * which stalls), while remote clients resolve the public A record.
++	 * The address in the SDP c-line is unaffected: it keeps using ourip,
++	 * which localnet=192.168.164.0/24 keeps on 192.168.1.110 for LAN legs. */
++	if (!ast_strlen_zero(externhost) && !ourip_is_loopback(&p->ourip)) {
++		snprintf(host, sizeof(host), "%s:%d", externhost, ast_sockaddr_port(&p->ourip));
++	} else {
++		ast_copy_string(host, ast_sockaddr_stringify_remote(&p->ourip), sizeof(host));
++	}
++
+ 	if (p->socket.type == AST_TRANSPORT_UDP) {
+ 		ast_string_field_build(p, our_contact, "<%s:%s%s%s>", use_sips ? "sips" : "sip",
+ 			user, ast_strlen_zero(user) ? "" : "@",
+-			ast_sockaddr_stringify_remote(&p->ourip));
++			host);
+ 	} else {
+ 		ast_string_field_build(p, our_contact, "<%s:%s%s%s;transport=%s>",
+ 			use_sips ? "sips" : "sip", user, ast_strlen_zero(user) ? "" : "@",
+-			ast_sockaddr_stringify_remote(&p->ourip), ast_str_to_lower(transport));
++			host, ast_str_to_lower(transport));
+ 	}
+ }
+ 
