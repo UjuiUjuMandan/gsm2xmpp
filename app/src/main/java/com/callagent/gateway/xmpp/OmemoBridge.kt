@@ -73,9 +73,24 @@ class OmemoBridge(
         const val DISCO_TYPE = "sms"
         const val DISCO_NAME = "gsm2xmpp"
         const val CAPS_NODE = "gsm2xmpp"
-        val DISCO_FEATURES = listOf(
+
+        /** Features every number-JID speaks, callable or not: the OMEMO
+         *  devicelist (what makes Conversations offer encryption to a
+         *  JID at all) and SDP offer/answer, which the RTP paths assume. */
+        private val BASE_FEATURES = listOf(
             "$NODE_DEVICES+notify",
             "urn:ietf:rfc:3264",
+        )
+
+        /** The jingle set is what makes a number-JID callable in the
+         *  owner's UI: RtpCapability requires jingle, ice-udp, rtp and
+         *  dtls plus the rtp:audio feature before the call button lights,
+         *  and jingle-message:0 is checked before a call is proposed at
+         *  all — without it the tap dies as "contact doesn't support
+         *  calls".  Advertised only while the bridge is armed — an
+         *  unarmed bridge answers every proposal with an instant
+         *  reject, so it must not look callable either. */
+        private val JINGLE_FEATURES = listOf(
             "urn:xmpp:jingle:1",
             "urn:xmpp:jingle:apps:rtp:1",
             "urn:xmpp:jingle:apps:rtp:audio",
@@ -84,12 +99,18 @@ class OmemoBridge(
             "urn:xmpp:jingle-message:0",
         )
 
+        /** The feature set behind both the caps hash in presence and the
+         *  disco#info answer — one source so the client's re-hash of our
+         *  answer can never disagree with the ver we advertised. */
+        fun discoFeatures(calls: Boolean): List<String> =
+            if (calls) BASE_FEATURES + JINGLE_FEATURES else BASE_FEATURES
+
         /** The ver attribute for [capsXml] — hashed the way this
          *  Conversations fork re-hashes our disco answer, which is not
          *  the way the XEP itself prescribes: identities and features
          *  joined with '<' separators instead of newlines.  Matching
          *  the XEP here would make the check faithful and useless. */
-        fun capsVer(): String {
+        fun capsVer(calls: Boolean): String {
             fun clean(v: String) = v.replace("<", "&lt;")
             val s = StringBuilder()
             s.append(clean(DISCO_CATEGORY)).append('/')
@@ -98,23 +119,33 @@ class OmemoBridge(
                 // blankNull turns into the second of two slashes.
                 .append('/')
                 .append(clean(DISCO_NAME)).append('<')
-            for (f in DISCO_FEATURES.sorted()) s.append(clean(f)).append('<')
+            for (f in discoFeatures(calls).sorted()) s.append(clean(f)).append('<')
             val sha1 = java.security.MessageDigest.getInstance("SHA-1")
                 .digest(s.toString().toByteArray(Charsets.UTF_8))
             return java.util.Base64.getEncoder().encodeToString(sha1)
         }
 
         /** The caps element for our presence stanzas: what makes the
-         *  owner's client ask about us in the first place. */
-        fun capsXml(): String =
+         *  owner's client ask about us in the first place.  The ver
+         *  flips with the armed state, so a toggle flip makes the
+         *  client re-resolve — that is how the call button retires. */
+        fun capsXml(calls: Boolean): String =
             "<c xmlns='http://jabber.org/protocol/caps' hash='sha-1' " +
-            "node='$CAPS_NODE' ver='${capsVer()}'/>"
+            "node='$CAPS_NODE' ver='${capsVer(calls)}'/>"
         private const val NUM_PREKEYS = 100
     }
 
     /** Set by the service once the transport exists; the fetch helpers
      *  below are dead until then. */
     @Volatile var transport: XmppTransport? = null
+
+    /** Whether presence should currently carry the jingle caps.  The
+     *  service keeps this in step with the armed Jingle bridge.  Plain
+     *  disco#info queries (no caps node) are answered from it; caps-
+     *  resolving queries are matched by the ver they name, which cannot
+     *  drift even if the toggle flips between our presence and the
+     *  query. */
+    @Volatile var advertiseCalls: Boolean = false
 
     /** The owner's device ids, cached to keep inbound SMS latency off the
      *  s2s round trip.  Refreshed on TTL or on any send that failed. */
@@ -205,15 +236,22 @@ class OmemoBridge(
         val from = iq.attr("from") ?: return null
         // The devicelist+notify feature is what tells a Conversations that
         // this JID speaks its OMEMO dialect, the same signal its own
-        // contacts' PEP publishes.
+        // contacts' PEP publishes.  The jingle set rides along only
+        // while the bridge is armed — an unarmed bridge must not look
+        // callable.
         //
-        // The jingle set is what makes a number-JID callable in the
-        // owner's UI: RtpCapability requires jingle, ice-udp, rtp and
-        // dtls plus the rtp:audio feature before the call button lights,
-        // and jingle-message:0 is checked before a call is proposed at
-        // all — without it the tap dies as "contact doesn't support
-        // calls".  The features come from [DISCO_FEATURES] so the caps
-        // ver in our presence and this answer can never drift apart.
+        // A caps-resolving query names our node#ver and the client
+        // re-hashes our answer against it, so the answer's features
+        // must match the ver ASKED, not today's armed state — a toggle
+        // flip between our presence and this query must not read as a
+        // mismatch and retire the JID's capabilities entirely.  Plain
+        // queries get whatever presence currently advertises.
+        val askedVer = query.attr("node")?.substringAfter('#', "")
+        val features = when (askedVer) {
+            capsVer(true) -> discoFeatures(true)
+            capsVer(false) -> discoFeatures(false)
+            else -> discoFeatures(advertiseCalls)
+        }
         val sb = StringBuilder()
         sb.append("<iq type='result' id='").append(esc(id)).append("' from='")
             .append(esc(to)).append("' to='").append(esc(from)).append("'>")
@@ -225,7 +263,7 @@ class OmemoBridge(
         sb.append("<identity category='").append(esc(DISCO_CATEGORY))
             .append("' type='").append(esc(DISCO_TYPE))
             .append("' name='").append(esc(DISCO_NAME)).append("'/>")
-        for (f in DISCO_FEATURES) {
+        for (f in features) {
             sb.append("<feature var='").append(esc(f)).append("'/>")
         }
         sb.append("</query></iq>")

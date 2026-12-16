@@ -1073,6 +1073,7 @@ class GatewayService : Service() {
         // the call toggle or edits the TURN settings must not be
         // swallowed by "same connection, nothing to do", or the bridge
         // would arm on first start and never re-arm again.
+        val hadCalls = jingleManager != null
         val wantCalls = cfgXmppEnabled && prefs.getBoolean("xmpp_calls", false) &&
             cfgXmppOwner.isNotEmpty()
         if (wantCalls && jingleManager == null) {
@@ -1098,6 +1099,18 @@ class GatewayService : Service() {
             jingleManager?.stop()
             jingleManager = null
         }
+
+        // The caps hash in our presence is what lights call buttons in
+        // the owner's client; it must follow the toggle, or a bridge
+        // that only rejects proposals keeps looking callable until some
+        // reconnect happens to refresh it.  Re-sending presence swaps
+        // the caps ver, the client re-resolves it with a disco query,
+        // and the answer matches by ver — so the button retires (or
+        // lights) immediately, even on the reused-connection path where
+        // onOnline never fires again.
+        val callsArmed = jingleManager != null
+        omemo?.advertiseCalls = callsArmed
+        if (callsArmed != hadCalls && xmppClient?.online == true) sendBridgePresence()
 
         val live = xmppClient
         // The enabled check is part of identity: unchecking SMS-as-XMPP
@@ -1134,6 +1147,7 @@ class GatewayService : Service() {
             .also { it.load(); omemoStore = it }
         val bridge = com.callagent.gateway.xmpp.OmemoBridge(this, store, log = { broadcastLog(it) })
         bridge.bootstrap()
+        bridge.advertiseCalls = jingleManager != null
 
         val x = com.callagent.gateway.xmpp.XmppTransport(
             host = cfgXmppHost,
@@ -1536,14 +1550,15 @@ class GatewayService : Service() {
      *  Conversations shows it under the contact's name.  The caps child
      *  is the whole outbound-call story: an unknown ver makes the owner's
      *  client resolve it with a disco#info query at us, and the cached
-     *  answer is what lights the call button for the number-JIDs. */
+     *  answer is what lights the call button for the number-JIDs — or,
+     *  with the Jingle bridge disarmed, keeps it dark. */
     private fun sendPresenceFrom(jid: String) {
         val x = xmppClient ?: return
         if (!x.online || cfgXmppOwner.isEmpty()) return
         x.send(
             "<presence from='${xmlEscape(jid)}' to='${xmlEscape(cfgXmppOwner)}'>" +
                 "<status>SMS bridge online</status>" +
-                com.callagent.gateway.xmpp.OmemoBridge.capsXml() +
+                com.callagent.gateway.xmpp.OmemoBridge.capsXml(jingleManager != null) +
                 "</presence>"
         )
     }
@@ -1551,6 +1566,13 @@ class GatewayService : Service() {
     private fun sendBridgePresence() {
         knownBridgeJids().forEach { sendPresenceFrom(it) }
     }
+
+    /** [android.os.SystemClock.elapsedRealtime] of the last presence
+     *  resend triggered by owner-available presence.  The owner's
+     *  server delivers their presence once per mirrored number-JID
+     *  subscription, so one reconnect is a burst — it must not turn
+     *  into one bridge-wide resend per stanza. */
+    private var lastOwnerPresenceAt = 0L
 
     /**
      * The owner's client is asking about one of our JIDs or asking to
@@ -1576,7 +1598,19 @@ class GatewayService : Service() {
             }
             "unsubscribe" ->
                 xmppClient?.send("<presence type='unsubscribed' from='${xmlEscape(to)}' to='${xmlEscape(bareFrom)}'/>")
-            else -> {}    // the owner's own presence or an ack — nothing to do
+            // The owner's own available presence: their client just
+            // (re)connected or changed networks.  Component JIDs get no
+            // server-side roster entries, so nobody ever probes them on
+            // the owner's behalf — without this, every owner reconnect
+            // left the bridge JIDs dark until our own next reconnect.
+            "" -> {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastOwnerPresenceAt > 5_000) {
+                    lastOwnerPresenceAt = now
+                    sendBridgePresence()
+                }
+            }
+            else -> {}    // the owner went unavailable, or an ack — nothing to do
         }
     }
 
